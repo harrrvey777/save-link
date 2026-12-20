@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <title>Saved Post Vault｜IG / Threads 收藏整理</title>
+    <meta
+      name="description"
+      content="分享 IG / Threads 貼文就自動收藏：AI 摘要、重點、自動分類與搜尋，照片優先瀏覽。免費版，資料存在你自己的 Cloudflare 後端或瀏覽器。"
+    />
+    <meta name="theme-color" content="#faf8f4" />
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link rel="icon" href="icons/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="icons/icon.svg" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="wrap header-inner">
+        <div class="brand">
+          <h1>Saved Post Vault</h1>
+          <p class="tagline">免費 AI 收藏整理 · IG / Threads</p>
+        </div>
+        <button
+          id="themeToggle"
+          class="btn btn-ghost btn-small"
+          type="button"
+          aria-label="切換深色／淺色模式"
+        >
+          深色
+        </button>
+      </div>
+    </header>
+
+    <main class="wrap">
+      <div
+        id="shareBanner"
+        class="share-banner"
+        role="status"
+        aria-live="polite"
+        hidden
+      ></div>
+
+      <!-- Quick add -->
+      <section aria-labelledby="addTitle" class="quick-add">
+        <h2 id="addTitle" class="visually-hidden">新增收藏</h2>
+        <form id="addForm" class="add-card">
+          <label class="visually-hidden" for="addUrls"
+            >貼文連結（可一次貼多個，或整段分享文字）</label
+          >
+          <textarea
+            id="addUrls"
+            rows="2"
+            required
+            placeholder="貼上 IG / Threads 連結，可一次貼多個…"
+          ></textarea>
+          <div class="category-row">
+            <label class="category-label" for="addCollection">分類</label>
+            <select id="addCollection" aria-label="分類（留空由 AI 自動分類）">
+              <option value="">自動分類</option>
+              <option value="釜山">釜山</option>
+              <option value="心理">心理</option>
+              <option value="美食">美食</option>
+              <option value="料理">料理</option>
+              <option value="程式">程式</option>
+            </select>
+          </div>
+          <div
+            id="categoryChips"
+            class="category-chips"
+            aria-label="快速選擇分類"
+          ></div>
+          <details class="disclosure add-details">
+            <summary>詳細選項</summary>
+            <div class="field-grid">
+              <label class="field">
+                <span>標題（只新增一篇時適用）</span>
+                <input
+                  id="addTitleInput"
+                  type="text"
+                  placeholder="例：深蹲姿勢教學"
+                />
+              </label>
+              <label class="field">
+                <span>為什麼收藏／筆記（只新增一篇時適用）</span>
+                <input
+                  id="addNotes"
+                  type="text"
+                  placeholder="例：下週訓練前看完整理重點"
+                />
+              </label>
+              <label class="field">
+                <span>標籤（逗號或空白分隔，套用到本次全部）</span>
+                <input id="addTags" type="text" placeholder="健身, 教學" />
+              </label>
+              <label class="field">
+                <span>狀態</span>
+                <select id="addStatus"></select>
+              </label>
+              <label class="field">
+                <span>優先級</span>
+                <select id="addPriority"></select>
+              </label>
+              <label class="field">
+                <span>回顧／提醒日期</span>
+                <input id="addReviewDate" type="date" />
+              </label>
+            </div>
+          </details>
+          <div class="add-actions">
+            <span
+              id="addFeedback"
+              class="feedback"
+              role="status"
+              aria-live="polite"
+            ></span>
+            <label class="btn btn-ghost file-btn" title="受眾限制抓不到時，上傳截圖或影片讓 AI 分析">
+              上傳截圖／影片
+              <input
+                id="uploadInput"
+                type="file"
+                accept="image/*,video/*,audio/*"
+                hidden
+              />
+            </label>
+            <button class="btn btn-primary" type="submit">收藏</button>
+          </div>
+          <p class="hint upload-hint">
+            受眾限制、後端抓不到的貼文，可上傳截圖（自動壓縮）或 25MB
+            以內的影片／音訊，AI 會擷取文字或轉錄後摘要分類。需先設定後端。
+          </p>
+        </form>
+      </section>
+
+      <details class="disclosure secondary-tools">
+        <summary>回顧工具</summary>
+      <!-- Due reminders (only shown when something is due) -->
+      <section class="due-card" id="duePanel" aria-label="到期回顧" hidden>
+        <h3>到期回顧</h3>
+        <ul id="dueList" class="due-list"></ul>
+      </section>
+
+      <!-- Review pick -->
+      <section class="review-card" aria-label="今日回顧">
+        <div class="review-head">
+          <div>
+            <h3>今日回顧</h3>
+            <p class="hint">抽一篇被遺忘的收藏，重新看它一眼。</p>
+          </div>
+          <button id="pickReviewBtn" class="btn btn-ghost" type="button">
+            抽一篇
+          </button>
+        </div>
+        <div id="reviewPick"></div>
+      </section>
+
+      </details>
+
+      <!-- Collection -->
+      <section aria-labelledby="listTitle" class="collection">
+        <div class="list-head">
+          <h2 id="listTitle">收藏庫</h2>
+          <span id="resultCount" class="result-count"></span>
+          <div class="list-actions">
+            <button
+              id="enrichBtn"
+              class="btn btn-ghost btn-small"
+              type="button"
+            >
+              補齊主旨
+            </button>
+          </div>
+        </div>
+        <p
+          id="enrichStatus"
+          class="hint list-action-status"
+          role="status"
+          aria-live="polite"
+          hidden
+        ></p>
+
+        <label class="visually-hidden" for="searchInput"
+          >搜尋（標題／作者／筆記／標籤／分類）</label
+        >
+        <input
+          id="searchInput"
+          class="search-input"
+          type="search"
+          placeholder="搜尋標題、作者、標籤…"
+        />
+
+        <div
+          id="categoryFilterChips"
+          class="category-filter-chips"
+          role="group"
+          aria-label="依分類篩選"
+        ></div>
+        <h3 id="dashboardTitle" class="visually-hidden">依狀態篩選</h3>
+        <div id="statCards" class="stat-chips" role="group" aria-label="依狀態篩選" hidden></div>
+
+        <details class="disclosure filter-details">
+          <summary>篩選與排序</summary>
+          <div class="field-grid filters">
+            <label class="field"
+              ><span>平台</span>
+              <select id="filterPlatform">
+                <option value="all">全部平台</option>
+                <option value="instagram">Instagram</option>
+                <option value="threads">Threads</option>
+                <option value="other">其他</option>
+              </select>
+            </label>
+            <label class="field"
+              ><span>狀態</span
+              ><select id="filterStatus"></select
+            ></label>
+            <label class="field"
+              ><span>標籤</span
+              ><select id="filterTag"></select
+            ></label>
+            <label class="field"
+              ><span>分類</span
+              ><select id="filterCollection"></select
+            ></label>
+            <label class="field"
+              ><span>排序</span>
+              <select id="sortBy">
+                <option value="newest">最新加入</option>
+                <option value="oldest">最舊加入</option>
+                <option value="reviewDate">回顧日期（近→遠）</option>
+                <option value="priority">優先級（高→低）</option>
+              </select>
+            </label>
+          </div>
+          <button id="clearFiltersBtn" class="btn btn-text" type="button">
+            清除篩選
+          </button>
+        </details>
+
+        <div id="emptyState" class="empty" hidden>
+          <p class="empty-mark" aria-hidden="true">§</p>
+          <h3 id="emptyTitle">收藏庫還是空的</h3>
+          <p id="emptyText">
+            把 IG / Threads
+            貼文連結貼到上方，之後就能用標籤、分類和搜尋快速找到。
+          </p>
+          <button id="loadDemoBtn" class="btn btn-ghost" type="button">
+            載入示範資料試用
+          </button>
+          <p class="hint">示範資料會標明「示範」，可隨時一鍵移除。</p>
+        </div>
+
+        <div id="itemList" class="item-list"></div>
+      </section>
+
+      <!-- Settings / more -->
+      <section class="more" aria-label="設定與更多">
+        <details class="disclosure more-item">
+          <summary><span id="backupTitle">備份與資料</span></summary>
+          <div class="more-body">
+            <p class="hint">
+              收藏資料只存在這台裝置的瀏覽器，不會上傳、也不會進到 GitHub
+              repo。換裝置或清除瀏覽器資料前，請先匯出 JSON 備份；CSV
+              適合用 Excel / Google 試算表檢視。
+            </p>
+            <div class="action-row">
+              <button id="exportJsonBtn" class="btn btn-ghost" type="button">
+                匯出 JSON 備份
+              </button>
+              <label class="btn btn-ghost file-btn">
+                匯入 JSON
+                <input
+                  id="importJsonInput"
+                  type="file"
+                  accept="application/json,.json"
+                  hidden
+                />
+              </label>
+              <button id="exportCsvBtn" class="btn btn-ghost" type="button">
+                匯出 CSV
+              </button>
+              <button
+                id="removeDemoBtn"
+                class="btn btn-text"
+                type="button"
+                hidden
+              >
+                移除示範資料
+              </button>
+              <button id="clearAllBtn" class="btn btn-text btn-danger" type="button">
+                清除全部資料
+              </button>
+            </div>
+            <p
+              id="backupFeedback"
+              class="feedback"
+              role="status"
+              aria-live="polite"
+            ></p>
+          </div>
+        </details>
+
+        <details class="disclosure more-item" id="syncDetails">
+          <summary><span id="syncTitle">跨裝置同步（選用）</span></summary>
+          <div class="more-body">
+            <p class="hint">
+              不設定也能完整使用。設定你自己部署的 Cloudflare Worker
+              後端後，可把收藏同步到其他裝置，iPhone
+              捷徑也能在背景直接存入，存入時會自動補上貼文主旨；收藏庫的「補齊主旨」可幫舊收藏補標題。部署步驟見
+              README 的「後端模式」。
+            </p>
+            <div class="field-grid">
+              <label class="field">
+                <span>API 網址（你的 Worker 網址）</span>
+                <input
+                  id="apiEndpoint"
+                  type="url"
+                  placeholder="https://saved-post-vault.你的帳號.workers.dev"
+                  autocomplete="off"
+                />
+              </label>
+              <label class="field">
+                <span>API Token（你自己設定的密鑰）</span>
+                <input
+                  id="apiToken"
+                  type="password"
+                  placeholder="只存在這台裝置的瀏覽器"
+                  autocomplete="off"
+                />
+              </label>
+            </div>
+            <div class="action-row">
+              <button id="saveBackendBtn" class="btn btn-primary" type="button">
+                儲存設定
+              </button>
+              <button id="testBackendBtn" class="btn btn-ghost" type="button">
+                測試連線
+              </button>
+              <button id="pushBackendBtn" class="btn btn-ghost" type="button">
+                推送本機收藏到後端
+              </button>
+              <button id="pullBackendBtn" class="btn btn-ghost" type="button">
+                從後端拉取合併
+              </button>
+              <button id="clearBackendBtn" class="btn btn-text" type="button">
+                清除設定
+              </button>
+            </div>
+            <p
+              id="syncFeedback"
+              class="feedback"
+              role="status"
+              aria-live="polite"
+            ></p>
+            <p class="hint">
+              Token 只存在這台裝置的 localStorage，不會進到 GitHub
+              repo；請勿把含 Token 的捷徑或截圖分享給別人。
+            </p>
+          </div>
+        </details>
+
+        <details class="disclosure more-item">
+          <summary><span id="helpTitle">快速收藏與說明</span></summary>
+          <div class="more-body help">
+            <h3>方法一：iPhone 分享收藏（iOS 捷徑，免後端）</h3>
+            <p>
+              iOS Safari 不支援讓網頁 App 出現在分享選單，所以 iPhone
+              用「捷徑」當橋樑：IG / Threads 按分享 → 選捷徑 →
+              自動開啟本工具並<strong>直接存入</strong>，畫面會顯示「已收藏」或「已存在」。
+            </p>
+            <ol>
+              <li>
+                開啟「捷徑」App → 右上角「+」新增捷徑，命名為「收藏到 Vault」
+              </li>
+              <li>
+                點捷徑名稱旁的設定（或下方 ⓘ）→
+                開啟「在分享選單中顯示」→「分享選單類型」勾選
+                <strong>URL 與文字</strong>（IG 有時把連結包在文字裡傳出）
+              </li>
+              <li>
+                加入動作「<strong>從輸入取得 URL</strong>」（Get URLs from
+                Input），輸入選「捷徑輸入」
+              </li>
+              <li>
+                加入「<strong>取得列表中的項目</strong>」取第 1 個項目
+              </li>
+              <li>
+                加入「<strong>URL 編碼</strong>」（URL Encode），對象選上一步的項目
+              </li>
+              <li>
+                加入「<strong>文字</strong>」，內容填：<code
+                  >https://你的網址/?autosave=1&amp;source=ios-shortcut&amp;url=</code
+                >
+                後面接上一步「URL 編碼」的結果（在文字欄位點變數插入）
+              </li>
+              <li>
+                加入「<strong>開啟 URL</strong>」（Open URL），網址選上一步的文字
+              </li>
+              <li>
+                完成。之後在 IG / Threads 貼文按「分享 → 收藏到
+                Vault」，就會跳到本工具並自動收藏；重複分享同一篇會顯示「已存在」
+              </li>
+            </ol>
+            <p class="hint">
+              此模式資料只存在這支 iPhone 的瀏覽器。想先填標籤再存，把網址裡的
+              <code>autosave=1&amp;</code> 拿掉，就會改成預填表單等你確認。
+            </p>
+
+            <h3>方法二：iPhone 背景收藏＋跨裝置同步（選用後端）</h3>
+            <p>
+              先依 README 部署你自己的 Cloudflare
+              Worker（免費帳號即可）並在上方「跨裝置同步」填好 API 網址與
+              Token，捷徑就能<strong>在背景直接存入、完全不打開本頁</strong>，其他裝置再「拉取合併」即可看到。
+            </p>
+            <ol>
+              <li>
+                同方法一建立捷徑，開啟「在分享選單中顯示」，類型勾 URL 與文字
+              </li>
+              <li>加入「從輸入取得 URL」→「取得列表中的項目」第 1 個</li>
+              <li>
+                加入「<strong>辭典</strong>」（Dictionary），新增兩個文字項目：<code
+                  >url</code
+                >
+                ＝上一步的連結、<code>source</code> ＝<code>ios-shortcut</code>
+              </li>
+              <li>
+                加入「<strong>取得 URL 內容</strong>」（Get Contents of
+                URL）：網址填 <code>https://你的Worker網址/items</code>，方法選
+                <strong>POST</strong>，要求內文選
+                <strong>JSON</strong> 並選上一步的辭典
+              </li>
+              <li>
+                在「標頭」新增兩列：<code>Authorization</code> ＝<code
+                  >Bearer 你的Token</code
+                >、<code>Content-Type</code> ＝<code>application/json</code>
+              </li>
+              <li>
+                （選用）加入「顯示通知」，文字填「已收藏到 Vault」，存完會有提示
+              </li>
+            </ol>
+            <p class="hint">注意：Token 就寫在捷徑裡，請勿把這個捷徑分享給別人。</p>
+
+            <h3>方法三：Android / 電腦 Chrome 分享收藏</h3>
+            <p>
+              用 Chrome
+              開啟本工具並「安裝應用程式／加入主畫面」後，本工具會出現在系統分享選單（PWA
+              share_target）；從 IG / Threads
+              分享過來會自動存入，同樣會顯示「已收藏／已存在」。
+            </p>
+
+            <h3>方法四：複製連結貼上（批量整理）</h3>
+            <p>
+              在 IG / Threads 貼文按「分享 →
+              複製連結」，回來貼到上方輸入框。一次貼很多個也可以，系統會自動辨識平台、作者、去重複（追蹤參數如
+              <code>igsh</code>、<code>utm_*</code> 會被移除）。
+            </p>
+
+            <h3>方法五：Bookmarklet（電腦瀏覽器）</h3>
+            <p>
+              把下面這段存成瀏覽器書籤，在貼文頁面點它，就會開啟本工具並自動收藏該頁（請先把
+              <code>YOUR-SITE-URL</code> 換成你部署後的網址）：
+            </p>
+            <pre class="code-block" id="bookmarkletCode"></pre>
+            <button id="copyBookmarkletBtn" class="btn btn-ghost btn-small" type="button">
+              複製 Bookmarklet
+            </button>
+            <p class="hint">
+              網址參數：<code>?url=貼文連結</code>、<code>?text=分享文字</code>、<code
+                >?title=標題</code
+              >
+              會預填表單；加上 <code>&amp;autosave=1</code> 則直接存入。
+            </p>
+
+            <h3>為什麼不能自動同步 IG / Threads 的「已收藏」？</h3>
+            <p>
+              Instagram 與 Threads 沒有提供讓一般使用者讀取自己收藏清單的官方
+              API，未登入也讀不到私人收藏；用非官方方式登入抓取有違反平台條款與帳號被鎖的風險。所以
+              v1 採「連結管理」：你貼連結、工具負責整理、提醒與搜尋。未來若官方
+              API 開放，路線圖見 README。
+            </p>
+
+            <h3>加到手機主畫面</h3>
+            <p>
+              用手機瀏覽器開啟部署後的網址 → 分享／選單 →「加入主畫面」，即可像
+              App 一樣開啟（PWA，離線也能開介面；資料仍存在裝置上）。
+            </p>
+          </div>
+        </details>
+      </section>
+    </main>
+
+    <footer class="wrap app-footer">
+      <p>Saved Post Vault — 開源、無追蹤、資料不出你的瀏覽器。</p>
+    </footer>
+
+    <!-- Detail dialog -->
+    <dialog id="detailDialog" aria-labelledby="detailTitle">
+      <div class="detail-body">
+        <button
+          class="btn btn-text btn-small detail-close"
+          type="button"
+          id="detailCloseBtn"
+          aria-label="關閉詳情"
+        >
+          關閉
+        </button>
+        <div id="detailContent"></div>
+      </div>
+    </dialog>
+
+    <!-- Edit dialog -->
+    <dialog id="editDialog" aria-labelledby="editTitle">
+      <form id="editForm" method="dialog">
+        <h3 id="editTitle">編輯收藏</h3>
+        <input id="editId" type="hidden" />
+        <label class="field"
+          ><span>連結</span><input id="editUrl" type="url" required
+        /></label>
+        <div class="field-grid">
+          <label class="field"
+            ><span>作者</span
+            ><input id="editAuthor" type="text" placeholder="不含 @"
+          /></label>
+          <label class="field"
+            ><span>標題</span><input id="editTitleInput" type="text"
+          /></label>
+        </div>
+        <label class="field"
+          ><span>為什麼收藏／筆記</span
+          ><textarea id="editNotes" rows="3"></textarea>
+        </label>
+        <div class="field-grid">
+          <label class="field"
+            ><span>標籤（逗號或空白分隔）</span
+            ><input id="editTags" type="text"
+          /></label>
+          <label class="field"
+            ><span>分類</span
+            ><select id="editCollection">
+              <option value="">未分類</option>
+              <option value="釜山">釜山</option>
+              <option value="心理">心理</option>
+              <option value="美食">美食</option>
+              <option value="料理">料理</option>
+              <option value="程式">程式</option>
+            </select></label
+          >
+          <label class="field"
+            ><span>狀態</span
+            ><select id="editStatus"></select
+          ></label>
+          <label class="field"
+            ><span>優先級</span
+            ><select id="editPriority"></select
+          ></label>
+          <label class="field"
+            ><span>回顧／提醒日期</span><input id="editReviewDate" type="date"
+          /></label>
+        </div>
+        <p id="editMeta" class="hint"></p>
+        <div class="form-actions">
+          <button class="btn btn-primary" type="submit">儲存</button>
+          <button class="btn btn-text" type="button" id="editCancelBtn">
+            取消
+          </button>
+        </div>
+      </form>
+    </dialog>
+
+    <script src="lib/core.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

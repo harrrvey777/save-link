@@ -1,0 +1,28 @@
+{
+  "background_color": "#faf8f4",
+  "description": "把 Instagram / Threads 收藏貼文的連結集中管理：標籤、分類、狀態、回顧提醒與搜尋。資料只存在你的瀏覽器。",
+  "display": "standalone",
+  "icons": [
+    {
+      "purpose": "any",
+      "sizes": "any",
+      "src": "icons/icon.svg",
+      "type": "image/svg+xml"
+    }
+  ],
+  "lang": "zh-Hant",
+  "name": "Saved Post Vault｜IG / Threads 收藏整理",
+  "scope": ".",
+  "share_target": {
+    "action": "./index.html?autosave=1&source=share-target",
+    "method": "GET",
+    "params": {
+      "text": "text",
+      "title": "title",
+      "url": "url"
+    }
+  },
+  "short_name": "Post Vault",
+  "start_url": ".",
+  "theme_color": "#faf8f4"
+}
