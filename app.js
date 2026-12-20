@@ -311,28 +311,26 @@
   }
 
   function fetchStatusLabel(item) {
-    if (item.fetchStatus === 'failed')
-      return '<span class="badge badge-warn">未抓取</span>';
-    if (item.fetchStatus === 'fetching' || item.analysisStatus === 'analyzing')
-      return '<span class="badge">分析中</span>';
-    if (item.fetchStatus === 'pending')
-      return '<span class="badge">待抓取</span>';
-    if (item.fetchStatus === 'partial')
-      return '<span class="badge badge-warn">部分抓取</span>';
-    return '';
+    var label = Core.fetchStatusBadge(item);
+    if (!label) return '';
+    var warn = item.fetchStatus === 'failed' ? ' badge-warn' : '';
+    return '<span class="badge' + warn + '">' + escapeHtml(label) + '</span>';
   }
 
   function itemCardHtml(item) {
-    var summary = item.aiSummary || item.notes || '';
+    var summary = Core.cardText(item, item.previewUrl ? 140 : 240);
     var preview = item.previewUrl
       ? '<img class="card-preview" src="' +
         escapeHtml(item.previewUrl) +
-        '" alt="" loading="lazy" referrerpolicy="no-referrer" />'
-      : '<div class="card-preview card-preview-empty" aria-hidden="true"><span>' +
-        escapeHtml(Core.PLATFORMS[item.platform] || '收藏') +
-        '</span></div>';
+        '" alt="" loading="lazy" referrerpolicy="no-referrer" ' +
+        'onerror="this.remove()" />'
+      : summary
+        ? ''
+        : '<div class="card-preview card-preview-empty" aria-hidden="true"><span>' +
+          escapeHtml(Core.PLATFORMS[item.platform] || '收藏') +
+          '</span></div>';
     return (
-      '<article class="item-card">' +
+      '<article class="item-card' + (item.previewUrl ? '' : ' item-card-text') + '">' +
       '<button type="button" class="card-main" data-action="detail" data-id="' +
       escapeHtml(item.id) +
       '" aria-label="查看詳情：' +
@@ -358,17 +356,6 @@
         ? '<span class="item-notes">' + escapeHtml(summary) + '</span>'
         : '') +
       '</span></button>' +
-      '<div class="item-actions">' +
-      '<a class="btn btn-text btn-small" href="' +
-      escapeHtml(item.url) +
-      '" target="_blank" rel="noopener noreferrer">原文</a>' +
-      '<button type="button" class="btn btn-text btn-small" data-action="edit" data-id="' +
-      escapeHtml(item.id) +
-      '">編輯</button>' +
-      '<button type="button" class="btn btn-text btn-small btn-danger" data-action="delete" data-id="' +
-      escapeHtml(item.id) +
-      '">刪除</button>' +
-      '</div>' +
       '</article>'
     );
   }
@@ -559,10 +546,13 @@
         escapeHtml(name || '未分類') + '</option>'
       );
     }).join('');
+    var captionText =
+      item.caption && item.caption !== item.aiSummary ? item.caption : '';
+    var captionExcerpt = Core.excerptText(captionText, 320);
     $('detailContent').innerHTML =
       (item.previewUrl
         ? '<img class="detail-preview" src="' + escapeHtml(item.previewUrl) +
-          '" alt="" referrerpolicy="no-referrer" />'
+          '" alt="" referrerpolicy="no-referrer" onerror="this.remove()" />'
         : '') +
       '<div class="card-badges">' +
       (item.collection
@@ -577,10 +567,15 @@
       (item.author
         ? '<p class="item-author">@' + escapeHtml(item.author) + '</p>'
         : '') +
-      (item.fetchStatus === 'failed'
-        ? '<p class="detail-warn">這篇後端抓不到內容' +
-          (item.fetchError ? '（' + escapeHtml(item.fetchError) + '）' : '') +
-          '。可上傳截圖或影片讓 AI 分析。</p>'
+      (captionText
+        ? '<section class="detail-section"><h4>貼文文字</h4>' +
+          '<p class="caption-text">' + escapeHtml(captionExcerpt) + '</p>' +
+          (captionText.length > captionExcerpt.length
+            ? '<details class="disclosure"><summary>查看全文</summary>' +
+              '<p class="transcript">' + escapeHtml(captionText) +
+              '</p></details>'
+            : '') +
+          '</section>'
         : '') +
       (item.aiSummary
         ? '<section class="detail-section"><h4>AI 摘要</h4><p>' +
@@ -594,16 +589,23 @@
         ? '<details class="disclosure detail-section"><summary>影片逐字稿</summary><p class="transcript">' +
           escapeHtml(item.transcript) + '</p></details>'
         : '') +
-      (item.caption && item.caption !== item.aiSummary
-        ? '<details class="disclosure detail-section"><summary>貼文原文</summary><p class="transcript">' +
-          escapeHtml(item.caption) + '</p></details>'
-        : '') +
+      (item.fetchStatus === 'failed'
+        ? '<p class="detail-warn">這篇後端抓不到內容' +
+          (item.fetchError ? '（' + escapeHtml(item.fetchError) + '）' : '') +
+          '。可展開「更多操作」上傳截圖或影片讓 AI 分析。</p>'
+        : item.fetchError && item.fetchStatus === 'partial'
+          ? '<p class="hint detail-fetch-hint">' +
+            escapeHtml(item.fetchError) + '</p>'
+          : '') +
+      '<details class="disclosure detail-more"><summary>更多操作</summary>' +
       '<div class="detail-actions">' +
       '<a class="btn btn-primary btn-small" href="' + escapeHtml(item.url) +
       '" target="_blank" rel="noopener noreferrer">開啟原貼文</a>' +
       '<button type="button" class="btn btn-ghost btn-small" data-detail-action="reanalyze">重新分析</button>' +
       '<label class="btn btn-ghost btn-small file-btn">上傳截圖／影片' +
       '<input type="file" accept="image/*,video/*,audio/*" hidden data-detail-upload /></label>' +
+      '<button type="button" class="btn btn-ghost btn-small" data-detail-action="edit">編輯</button>' +
+      '<button type="button" class="btn btn-ghost btn-small btn-danger" data-detail-action="delete">刪除</button>' +
       '</div>' +
       '<p class="hint">截圖會自動壓縮；影片／音訊上限 25MB。分析需已設定後端。</p>' +
       '<p id="detailFeedback" class="feedback" role="status" aria-live="polite"></p>' +
@@ -615,7 +617,7 @@
       '<label class="field"><span>備註</span><textarea id="detailNotes" rows="3">' +
       escapeHtml(item.notes || '') + '</textarea></label>' +
       '<button class="btn btn-ghost btn-small" type="submit">儲存修改</button>' +
-      '</form>';
+      '</form></details>';
 
     $('detailEditForm').addEventListener('submit', function (event) {
       event.preventDefault();
@@ -1927,10 +1929,18 @@
       $('detailDialog').close();
     });
     $('detailContent').addEventListener('click', function (event) {
-      var btn = event.target.closest('[data-detail-action="reanalyze"]');
-      if (btn && state.detailId) {
-        var item = findItem(state.detailId);
-        if (item) reanalyzeItem(item);
+      var btn = event.target.closest('[data-detail-action]');
+      if (!btn || !state.detailId) return;
+      var item = findItem(state.detailId);
+      if (!item) return;
+      var action = btn.getAttribute('data-detail-action');
+      if (action === 'reanalyze') reanalyzeItem(item);
+      else if (action === 'edit') {
+        $('detailDialog').close();
+        openEdit(item.id);
+      } else if (action === 'delete') {
+        deleteItem(item.id);
+        if (!findItem(item.id)) $('detailDialog').close();
       }
     });
     $('detailContent').addEventListener('change', function (event) {

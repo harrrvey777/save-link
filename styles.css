@@ -973,3 +973,43 @@ dialog h3 {
 }
 .detail-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 1.2rem; }
 .detail-edit { margin-top: 1.3rem; border-top: 1px solid var(--border); padding-top: 1.1rem; }
+
+/* ---------- calm refresh: text-first cards, folded secondary UI ---------- */
+.wrap { width: min(720px, 100% - 2rem); }
+.header-inner { padding-block: 1.4rem 1rem; }
+.brand h1 { font-size: 1.6rem; letter-spacing: 0.02em; }
+.tagline { letter-spacing: 0.04em; }
+.add-card { border-radius: 20px; padding: 1rem 1.1rem 0.7rem; }
+.add-actions { margin-top: 0.2rem; }
+.search-input { border-radius: 14px; }
+.disclosure > summary { padding-block: 0.15rem; }
+.nested-disclosure {
+  border-top: 1px solid var(--border);
+  margin-top: 0.9rem;
+  padding-top: 0.35rem;
+}
+.filter-details .stat-chips { margin: 0.4rem 0 0.8rem; }
+.item-card {
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  box-shadow: var(--shadow);
+  background: var(--surface);
+}
+.card-body { padding: 0.8rem 0.9rem 0.9rem; }
+.item-card .item-title { font-weight: 650; line-height: 1.4; }
+.item-card .item-author { color: var(--muted); margin-top: 0.15rem; }
+.item-card .item-notes {
+  display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden;
+  color: var(--muted); line-height: 1.55; margin-top: 0.35rem;
+}
+.item-card-text .item-notes { -webkit-line-clamp: 7; font-size: 0.92rem; }
+.card-preview-empty { aspect-ratio: 16 / 10; font-size: 0.9rem; }
+.caption-text { white-space: pre-wrap; line-height: 1.65; }
+.detail-fetch-hint { margin-top: 1rem; font-size: 0.85rem; }
+.detail-more {
+  border-top: 1px solid var(--border);
+  margin-top: 1.2rem;
+  padding-top: 0.3rem;
+}
+.detail-more .detail-actions { margin-top: 0.4rem; }
+.detail-more .detail-edit { margin-top: 1rem; }

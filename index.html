@@ -6,7 +6,7 @@
       name="viewport"
       content="width=device-width, initial-scale=1, viewport-fit=cover"
     />
-    <title>Saved Post Vault｜IG / Threads 收藏整理</title>
+    <title>Save Link｜IG / Threads 收藏整理</title>
     <meta
       name="description"
       content="分享 IG / Threads 貼文就自動收藏：AI 摘要、重點、自動分類與搜尋，照片優先瀏覽。免費版，資料存在你自己的 Cloudflare 後端或瀏覽器。"
@@ -21,8 +21,8 @@
     <header class="app-header">
       <div class="wrap header-inner">
         <div class="brand">
-          <h1>Saved Post Vault</h1>
-          <p class="tagline">免費 AI 收藏整理 · IG / Threads</p>
+          <h1>Save Link</h1>
+          <p class="tagline">IG / Threads 收藏 · AI 整理</p>
         </div>
         <button
           id="themeToggle"
@@ -57,24 +57,33 @@
             required
             placeholder="貼上 IG / Threads 連結，可一次貼多個…"
           ></textarea>
-          <div class="category-row">
-            <label class="category-label" for="addCollection">分類</label>
-            <select id="addCollection" aria-label="分類（留空由 AI 自動分類）">
-              <option value="">自動分類</option>
-              <option value="釜山">釜山</option>
-              <option value="心理">心理</option>
-              <option value="美食">美食</option>
-              <option value="料理">料理</option>
-              <option value="程式">程式</option>
-            </select>
+          <div class="add-actions">
+            <span
+              id="addFeedback"
+              class="feedback"
+              role="status"
+              aria-live="polite"
+            ></span>
+            <button class="btn btn-primary" type="submit">收藏</button>
           </div>
-          <div
-            id="categoryChips"
-            class="category-chips"
-            aria-label="快速選擇分類"
-          ></div>
           <details class="disclosure add-details">
             <summary>詳細選項</summary>
+            <div class="category-row">
+              <label class="category-label" for="addCollection">分類</label>
+              <select id="addCollection" aria-label="分類（留空由 AI 自動分類）">
+                <option value="">自動分類</option>
+                <option value="釜山">釜山</option>
+                <option value="心理">心理</option>
+                <option value="美食">美食</option>
+                <option value="料理">料理</option>
+                <option value="程式">程式</option>
+              </select>
+            </div>
+            <div
+              id="categoryChips"
+              class="category-chips"
+              aria-label="快速選擇分類"
+            ></div>
             <div class="field-grid">
               <label class="field">
                 <span>標題（只新增一篇時適用）</span>
@@ -109,29 +118,22 @@
                 <input id="addReviewDate" type="date" />
               </label>
             </div>
+            <div class="action-row">
+              <label class="btn btn-ghost file-btn" title="受眾限制抓不到時，上傳截圖或影片讓 AI 分析">
+                上傳截圖／影片
+                <input
+                  id="uploadInput"
+                  type="file"
+                  accept="image/*,video/*,audio/*"
+                  hidden
+                />
+              </label>
+            </div>
+            <p class="hint upload-hint">
+              受眾限制、後端抓不到的貼文，可上傳截圖（自動壓縮）或 25MB
+              以內的影片／音訊，AI 會擷取文字或轉錄後摘要分類。需先設定後端。
+            </p>
           </details>
-          <div class="add-actions">
-            <span
-              id="addFeedback"
-              class="feedback"
-              role="status"
-              aria-live="polite"
-            ></span>
-            <label class="btn btn-ghost file-btn" title="受眾限制抓不到時，上傳截圖或影片讓 AI 分析">
-              上傳截圖／影片
-              <input
-                id="uploadInput"
-                type="file"
-                accept="image/*,video/*,audio/*"
-                hidden
-              />
-            </label>
-            <button class="btn btn-primary" type="submit">收藏</button>
-          </div>
-          <p class="hint upload-hint">
-            受眾限制、後端抓不到的貼文，可上傳截圖（自動壓縮）或 25MB
-            以內的影片／音訊，AI 會擷取文字或轉錄後摘要分類。需先設定後端。
-          </p>
         </form>
       </section>
 
@@ -164,15 +166,6 @@
         <div class="list-head">
           <h2 id="listTitle">收藏庫</h2>
           <span id="resultCount" class="result-count"></span>
-          <div class="list-actions">
-            <button
-              id="enrichBtn"
-              class="btn btn-ghost btn-small"
-              type="button"
-            >
-              補齊主旨
-            </button>
-          </div>
         </div>
         <p
           id="enrichStatus"
@@ -198,11 +191,10 @@
           role="group"
           aria-label="依分類篩選"
         ></div>
-        <h3 id="dashboardTitle" class="visually-hidden">依狀態篩選</h3>
-        <div id="statCards" class="stat-chips" role="group" aria-label="依狀態篩選" hidden></div>
-
         <details class="disclosure filter-details">
           <summary>篩選與排序</summary>
+          <h3 id="dashboardTitle" class="visually-hidden">依狀態篩選</h3>
+          <div id="statCards" class="stat-chips" role="group" aria-label="依狀態篩選"></div>
           <div class="field-grid filters">
             <label class="field"
               ><span>平台</span>
@@ -235,9 +227,14 @@
               </select>
             </label>
           </div>
-          <button id="clearFiltersBtn" class="btn btn-text" type="button">
-            清除篩選
-          </button>
+          <div class="action-row">
+            <button id="clearFiltersBtn" class="btn btn-text" type="button">
+              清除篩選
+            </button>
+            <button id="enrichBtn" class="btn btn-ghost btn-small" type="button">
+              補齊主旨
+            </button>
+          </div>
         </details>
 
         <div id="emptyState" class="empty" hidden>
@@ -328,6 +325,8 @@
                 用配對碼連接
               </button>
             </div>
+            <details class="disclosure nested-disclosure">
+              <summary>手動設定（後端網址與 Token）</summary>
             <p class="hint">
               不設定也能完整使用。設定你自己部署的 Cloudflare Worker
               後端後，可把收藏同步到其他裝置，iPhone
@@ -384,6 +383,7 @@
                 清除設定
               </button>
             </div>
+            </details>
             <p
               id="syncFeedback"
               class="feedback"
@@ -528,7 +528,7 @@
     </main>
 
     <footer class="wrap app-footer">
-      <p>Saved Post Vault — 開源、無追蹤、資料不出你的瀏覽器。</p>
+      <p>Save Link — 開源、無追蹤、資料不出你的瀏覽器。</p>
     </footer>
 
     <!-- Detail dialog -->
