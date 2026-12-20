@@ -473,6 +473,33 @@ test('fetchStatusBadge: partial shows no badge, actionable states stay', () => {
   assert.equal(Core.fetchStatusBadge(null), '');
 });
 
+test('normalizeDisplaySettings: defaults smaller, invalid values fall back', () => {
+  assert.deepEqual(Core.normalizeDisplaySettings(null), {
+    mode: 'mixed',
+    size: 'small'
+  });
+  assert.deepEqual(Core.normalizeDisplaySettings({}), {
+    mode: 'mixed',
+    size: 'small'
+  });
+  assert.deepEqual(
+    Core.normalizeDisplaySettings({ mode: 'list', size: 'large' }),
+    { mode: 'list', size: 'large' }
+  );
+  assert.deepEqual(
+    Core.normalizeDisplaySettings({ mode: 'photo', size: 'medium' }),
+    { mode: 'photo', size: 'medium' }
+  );
+  assert.deepEqual(
+    Core.normalizeDisplaySettings({ mode: 'bogus', size: 'huge' }),
+    { mode: 'mixed', size: 'small' }
+  );
+  assert.deepEqual(Core.normalizeDisplaySettings('list'), {
+    mode: 'mixed',
+    size: 'small'
+  });
+});
+
 test('cardText: summary first, then caption, then notes, truncated', () => {
   assert.equal(
     Core.cardText({ aiSummary: '摘要文字', caption: '原文文字' }),
