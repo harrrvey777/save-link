@@ -1008,3 +1008,88 @@ dialog h3 {
 }
 .card-meta .card-badges { margin: 0; }
 .card-meta .item-author { margin: 0; }
+
+/* ---------- multi-image carousel + download ---------- */
+.detail-carousel {
+  display: flex; overflow-x: auto; scroll-snap-type: x mandatory;
+  width: calc(100% + 2.5rem); margin: 0 -1.25rem 0.4rem;
+  scrollbar-width: none; -webkit-overflow-scrolling: touch;
+  background: var(--surface-2);
+}
+.detail-carousel::-webkit-scrollbar { display: none; }
+.carousel-slide { flex: 0 0 100%; scroll-snap-align: start; }
+.carousel-slide img {
+  display: block; width: 100%; max-height: 55dvh; object-fit: cover;
+  background: var(--surface-2);
+}
+.carousel-meta {
+  display: flex; align-items: center; justify-content: center; gap: 0.6rem;
+  color: var(--muted); font-size: 0.82rem; font-variant-numeric: tabular-nums;
+  margin-bottom: 0.8rem;
+}
+.carousel-dots { display: inline-flex; gap: 0.3rem; }
+.carousel-dot {
+  width: 7px; height: 7px; border-radius: 999px;
+  background: var(--border-strong);
+}
+.carousel-dot.active { background: var(--accent); }
+.download-actions { margin-top: 1rem; }
+
+/* ---------- custom category add chip ---------- */
+.category-add-chip {
+  min-width: 44px; justify-content: center; padding-inline: 0.7rem;
+  font-size: 1.15rem; line-height: 1; color: var(--accent);
+  border-style: dashed;
+}
+
+/* ---------- multi-select + batch delete ---------- */
+.select-bar {
+  position: sticky; top: 0.5rem; z-index: 5;
+  display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;
+  margin: 0.8rem 0; padding: 0.55rem 0.7rem;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 14px; box-shadow: var(--shadow);
+}
+.select-bar[hidden] { display: none; }
+.select-count { font-weight: 650; margin-right: auto; }
+.item-card { position: relative; }
+.item-card.selectable { outline: 1px dashed var(--border-strong); outline-offset: -1px; }
+.item-card.selected { outline: 2px solid var(--accent); outline-offset: -2px; }
+.select-check {
+  position: absolute; top: 0.5rem; right: 0.5rem; z-index: 2;
+  width: 26px; height: 26px; border-radius: 999px;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--surface); border: 2px solid var(--border-strong);
+  color: var(--ink-text); font-size: 0.9rem; font-weight: 700;
+  pointer-events: none;
+}
+.item-card.selected .select-check {
+  background: var(--accent); border-color: var(--accent);
+}
+
+/* ---------- long-press action sheet ---------- */
+.action-sheet { position: fixed; inset: 0; z-index: 60; }
+.action-sheet[hidden] { display: none; }
+.action-sheet-backdrop {
+  position: absolute; inset: 0; background: rgba(20, 16, 10, 0.45);
+}
+.action-sheet-panel {
+  position: absolute; left: 0.75rem; right: 0.75rem;
+  bottom: calc(0.75rem + env(safe-area-inset-bottom));
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 18px; padding: 0.6rem; box-shadow: var(--shadow);
+}
+@media (min-width: 760px) {
+  .action-sheet-panel { left: 50%; right: auto; width: 380px; transform: translateX(-50%); }
+}
+.action-sheet-title {
+  margin: 0.3rem 0.6rem 0.5rem; color: var(--muted); font-size: 0.9rem;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.action-sheet-btn {
+  appearance: none; display: block; width: 100%; min-height: 52px;
+  border: none; border-top: 1px solid var(--border);
+  background: none; color: var(--text); font: inherit; font-size: 1rem;
+  cursor: pointer; -webkit-tap-highlight-color: transparent;
+}
+.action-sheet-btn.danger { color: var(--danger); font-weight: 650; }

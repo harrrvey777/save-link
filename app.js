@@ -11,15 +11,64 @@
   var THEME_KEY = 'saved-post-vault:theme';
   var BACKEND_KEY = 'saved-post-vault:backend';
   var DISPLAY_KEY = 'saved-post-vault:display';
+  var CATEGORIES_KEY = 'saved-post-vault:custom-categories';
   var DEFAULT_BACKEND = 'https://saved-post-vault.harrrvey777.workers.dev';
 
   var state = {
     items: loadItems(),
-    reviewPickId: null,
     activeCategory: 'all',
     detailId: null,
-    display: loadDisplaySettings()
+    detailImageIndex: 0,
+    display: loadDisplaySettings(),
+    customCategories: loadCustomCategories(),
+    selectMode: false,
+    selectedIds: {},
+    sheetItemId: null
   };
+
+  function loadCustomCategories() {
+    try {
+      return Core.normalizeCustomCategories(
+        JSON.parse(localStorage.getItem(CATEGORIES_KEY) || '[]')
+      );
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function saveCustomCategories() {
+    try {
+      localStorage.setItem(
+        CATEGORIES_KEY,
+        JSON.stringify(state.customCategories)
+      );
+    } catch (e) { /* optional */ }
+  }
+
+  /* Fixed five + custom + any category already used by an item. */
+  function allCategories() {
+    var extras = state.customCategories.slice();
+    state.items.forEach(function (item) {
+      if (
+        item.collection &&
+        Core.CATEGORIES.indexOf(item.collection) === -1 &&
+        extras.indexOf(item.collection) === -1
+      ) {
+        extras.push(item.collection);
+      }
+    });
+    return Core.CATEGORIES.concat(Core.normalizeCustomCategories(extras));
+  }
+
+  function categoryOptionsHtml(selected) {
+    return [''].concat(allCategories()).map(function (name) {
+      return (
+        '<option value="' + escapeHtml(name) + '"' +
+        (selected === name ? ' selected' : '') + '>' +
+        escapeHtml(name || '未分類') + '</option>'
+      );
+    }).join('');
+  }
 
   function loadDisplaySettings() {
     try {
@@ -174,22 +223,24 @@
     var current = collectionSelect.value || 'all';
     collectionSelect.innerHTML =
       '<option value="all">全部分類</option>' +
-      Core.CATEGORIES.map(function (name) {
+      allCategories().map(function (name) {
         return '<option value="' + escapeHtml(name) + '">' + escapeHtml(name) + '</option>';
       }).join('') +
       '<option value="__uncategorized">未分類</option>';
-    collectionSelect.value = current;
+    collectionSelect.value = Array.from(collectionSelect.options).some(
+      function (o) { return o.value === current; }
+    ) ? current : 'all';
     renderCategoryFilterChips();
   }
 
   function renderCategoryFilterChips() {
     var wrap = $('categoryFilterChips');
     if (!wrap) return;
-    var counts = Core.categoryCounts(state.items);
+    var counts = Core.categoryCounts(state.items, allCategories());
     var chips = [{ value: 'all', label: '全部', count: counts.total }]
       .concat(
-        Core.CATEGORIES.map(function (name) {
-          return { value: name, label: name, count: counts[name] };
+        allCategories().map(function (name) {
+          return { value: name, label: name, count: counts[name] || 0 };
         })
       )
       .concat([
@@ -212,23 +263,142 @@
           '</span></button>'
         );
       })
-      .join('');
+      .join('') +
+      '<button type="button" class="category-filter-chip category-add-chip" ' +
+      'id="addCategoryBtn" aria-label="新增類別" title="新增類別">＋</button>';
     Array.from(wrap.querySelectorAll('[data-filter-category]')).forEach(
       function (btn) {
         btn.addEventListener('click', function () {
+          if (btn.dataset.longPressed) {
+            delete btn.dataset.longPressed;
+            return;
+          }
           state.activeCategory = btn.getAttribute('data-filter-category');
           $('filterCollection').value = state.activeCategory;
           renderList();
         });
+        attachLongPress(btn, function () {
+          var name = btn.getAttribute('data-filter-category');
+          if (state.customCategories.indexOf(name) !== -1) {
+            btn.dataset.longPressed = '1';
+            deleteCustomCategory(name);
+          }
+        });
       }
     );
+    var addBtn = $('addCategoryBtn');
+    if (addBtn) addBtn.addEventListener('click', addCustomCategory);
+  }
+
+
+  /* Long-press helper (touch + mouse), ~500ms, cancels on move/scroll. */
+  function attachLongPress(el, handler) {
+    var timer = null;
+    var startX = 0;
+    var startY = 0;
+    function clear() {
+      if (timer) clearTimeout(timer);
+      timer = null;
+    }
+    el.addEventListener('pointerdown', function (event) {
+      startX = event.clientX;
+      startY = event.clientY;
+      clear();
+      timer = setTimeout(function () {
+        timer = null;
+        handler(event);
+      }, 500);
+    });
+    el.addEventListener('pointermove', function (event) {
+      if (
+        Math.abs(event.clientX - startX) > 10 ||
+        Math.abs(event.clientY - startY) > 10
+      ) clear();
+    });
+    ['pointerup', 'pointercancel', 'pointerleave'].forEach(function (name) {
+      el.addEventListener(name, clear);
+    });
+    el.addEventListener('contextmenu', function (event) {
+      event.preventDefault();
+    });
+  }
+
+  function addCustomCategory() {
+    var raw = window.prompt('新類別名稱（最多 20 字）');
+    if (raw === null) return;
+    var name = Core.normalizeCustomCategories([raw])[0];
+    if (!name) {
+      window.alert('這個名稱不能用（固定類別、未分類、全部已存在，或名稱是空的）。');
+      return;
+    }
+    if (allCategories().indexOf(name) !== -1) {
+      state.activeCategory = name;
+      renderList();
+      return;
+    }
+    state.customCategories.push(name);
+    saveCustomCategories();
+    state.activeCategory = name;
+    renderAll();
+    var settings = loadBackendSettings();
+    if (backendConfigured(settings)) {
+      apiRequest(settings, 'POST', '/categories', { name: name }).catch(
+        function (err) {
+          setFeedback(
+            'listFeedback',
+            '類別已加在本機，但同步到後端失敗（' + err.message + '），下次同步會再試。',
+            true
+          );
+        }
+      );
+    }
+  }
+
+  function deleteCustomCategory(name) {
+    var affected = state.items.filter(function (i) {
+      return i.collection === name;
+    }).length;
+    if (
+      !window.confirm(
+        '刪除類別「' + name + '」？' +
+          (affected
+            ? '\n裡面 ' + affected + ' 篇收藏會變成未分類，收藏本身不會被刪。'
+            : '')
+      )
+    ) return;
+    function applyLocal() {
+      state.customCategories = state.customCategories.filter(function (c) {
+        return c !== name;
+      });
+      state.items.forEach(function (item) {
+        if (item.collection === name) {
+          item.collection = '';
+          touch(item);
+        }
+      });
+      if (state.activeCategory === name) state.activeCategory = 'all';
+      saveCustomCategories();
+      saveItems();
+      renderAll();
+    }
+    var settings = loadBackendSettings();
+    if (!backendConfigured(settings)) {
+      applyLocal();
+      return;
+    }
+    apiRequest(
+      settings,
+      'DELETE',
+      '/categories/' + encodeURIComponent(name)
+    ).then(applyLocal).catch(function (err) {
+      window.alert('刪除類別失敗（後端：' + err.message + '），類別保留。');
+    });
   }
 
   /* ---------- rendering ---------- */
 
   function renderStats() {
     var counts = Core.countByStatus(state.items);
-    var dueCount = Core.getDueItems(state.items).length;
     var activeStatus = $('filterStatus') ? $('filterStatus').value : 'all';
     var cards = [{ label: '全部', num: counts.total, status: 'all' }].concat(
       Core.STATUSES.map(function (s) {
@@ -253,13 +423,6 @@
         );
       })
       .join('');
-    if (dueCount > 0) {
-      html +=
-        '<span class="stat-chip due" aria-label="到期回顧數量">到期回顧' +
-        '<span class="num">' +
-        dueCount +
-        '</span></span>';
-    }
     $('statCards').innerHTML = html;
     Array.from($('statCards').querySelectorAll('[data-stat-status]')).forEach(
       function (btn) {
@@ -269,33 +432,6 @@
         });
       }
     );
-  }
-
-  function renderDue() {
-    var due = Core.getDueItems(state.items);
-    var panel = $('duePanel');
-    panel.hidden = due.length === 0;
-    $('dueList').innerHTML = due
-      .map(function (item) {
-        var overdue = Core.isOverdue(item);
-        return (
-          '<li><a href="' +
-          escapeHtml(item.url) +
-          '" target="_blank" rel="noopener noreferrer">' +
-          escapeHtml(displayTitle(item)) +
-          '</a>' +
-          '<span class="due-when' +
-          (overdue ? ' overdue' : '') +
-          '">' +
-          (overdue ? '已逾期 ' : '今天到期 ') +
-          escapeHtml(item.reviewDate) +
-          '</span>' +
-          '<button type="button" class="btn btn-text btn-small" data-action="reviewed" data-id="' +
-          escapeHtml(item.id) +
-          '">標記已回顧</button></li>'
-        );
-      })
-      .join('');
   }
 
   function fetchStatusLabel(item) {
@@ -312,6 +448,9 @@
         ? '<span class="badge badge-category">' + escapeHtml(item.collection) + '</span>'
         : '<span class="badge">未分類</span>') +
       (item.mediaType === 'video' ? '<span class="badge">影片</span>' : '') +
+      (Core.itemImages(item).length > 1
+        ? '<span class="badge">' + Core.itemImages(item).length + ' 張圖</span>'
+        : '') +
       fetchStatusLabel(item) +
       (item.isDemo ? '<span class="badge">示範</span>' : '') +
       '</span>'
@@ -319,10 +458,11 @@
   }
 
   function cardPreviewHtml(item, summary) {
-    if (item.previewUrl) {
+    var preview = item.previewUrl || Core.itemImages(item)[0] || '';
+    if (preview) {
       return (
         '<img class="card-preview" src="' +
-        escapeHtml(item.previewUrl) +
+        escapeHtml(preview) +
         '" alt="" loading="lazy" referrerpolicy="no-referrer" ' +
         'onerror="this.remove()" />'
       );
@@ -344,13 +484,22 @@
    */
   function itemCardHtml(item, modeOverride) {
     var mode = modeOverride || state.display.mode;
+    var preview = item.previewUrl || Core.itemImages(item)[0] || '';
     var summary = Core.cardText(
       item,
-      mode === 'list' ? 180 : item.previewUrl ? 140 : 240
+      mode === 'list' ? 180 : preview ? 140 : 240
     );
+    var selected = Boolean(state.selectedIds[item.id]);
     var open =
       '<article class="item-card item-card-' + mode +
-      (item.previewUrl ? '' : ' item-card-text') + '">' +
+      (preview ? '' : ' item-card-text') +
+      (state.selectMode ? ' selectable' : '') +
+      (selected ? ' selected' : '') +
+      '" data-card-id="' + escapeHtml(item.id) + '">' +
+      (state.selectMode
+        ? '<span class="select-check" aria-hidden="true">' +
+          (selected ? '✓' : '') + '</span>'
+        : '') +
       '<button type="button" class="card-main" data-action="detail" data-id="' +
       escapeHtml(item.id) +
       '" aria-label="查看詳情：' +
@@ -363,9 +512,9 @@
       : '';
 
     if (mode === 'list') {
-      var thumb = item.previewUrl
+      var thumb = preview
         ? '<img class="card-thumb" src="' +
-          escapeHtml(item.previewUrl) +
+          escapeHtml(preview) +
           '" alt="" loading="lazy" referrerpolicy="no-referrer" ' +
           'onerror="this.remove()" />'
         : '<span class="card-thumb card-thumb-empty" aria-hidden="true">' +
@@ -396,7 +545,7 @@
         '<span class="card-body">' +
         title +
         author +
-        (!item.previewUrl && summary
+        (!preview && summary
           ? '<span class="item-notes">' + escapeHtml(summary) + '</span>'
           : '') +
         cardBadgesHtml(item) +
@@ -494,6 +643,7 @@
         return itemCardHtml(item);
       })
       .join('');
+    renderSelectBar(filtered);
     renderCategoryFilterChips();
     renderStats();
     $('removeDemoBtn').hidden = !state.items.some(function (i) {
@@ -501,26 +651,10 @@
     });
   }
 
-  function renderReviewPick() {
-    var container = $('reviewPick');
-    var item = state.items.find(function (i) {
-      return i.id === state.reviewPickId;
-    });
-    if (!item) {
-      container.innerHTML = state.items.length
-        ? ''
-        : '<p class="hint">先加入幾篇收藏，這裡就能每天抽一篇回顧。</p>';
-      return;
-    }
-    container.innerHTML = itemCardHtml(item, 'mixed');
-  }
-
   function renderAll() {
     refreshFilterOptions();
     renderStats();
-    renderDue();
     renderList();
-    renderReviewPick();
   }
 
   /* ---------- item operations ---------- */
@@ -535,18 +669,6 @@
     item.updatedAt = new Date().toISOString();
   }
 
-  function markReviewed(id) {
-    var item = findItem(id);
-    if (!item) return;
-    item.lastReviewedAt = new Date().toISOString();
-    // Reviewed today: clear the reminder so it stops nagging; user can set
-    // a new review date in 編輯 if they want another round.
-    item.reviewDate = '';
-    touch(item);
-    saveItems();
-    renderAll();
-  }
-
   function advanceStatus(id) {
     var item = findItem(id);
     if (!item) return;
@@ -556,44 +678,146 @@
     renderAll();
   }
 
-  function deleteItem(id) {
+  function selectedCount() {
+    return Object.keys(state.selectedIds).filter(function (id) {
+      return state.selectedIds[id];
+    }).length;
+  }
+
+  function renderSelectBar(filtered) {
+    var bar = $('selectBar');
+    if (!bar) return;
+    bar.hidden = !state.selectMode;
+    if (!state.selectMode) return;
+    var count = selectedCount();
+    $('selectCount').textContent = '已選 ' + count + ' 篇';
+    $('batchDeleteBtn').disabled = count === 0;
+    var list = filtered || currentFilteredItems();
+    $('selectAllBtn').textContent =
+      list.length && list.every(function (i) { return state.selectedIds[i.id]; })
+        ? '取消全選'
+        : '全選';
+  }
+
+  function enterSelectMode(id) {
+    state.selectMode = true;
+    if (id) state.selectedIds[id] = true;
+    renderList();
+  }
+
+  function exitSelectMode() {
+    state.selectMode = false;
+    state.selectedIds = {};
+    renderList();
+  }
+
+  function toggleSelected(id) {
+    if (state.selectedIds[id]) delete state.selectedIds[id];
+    else state.selectedIds[id] = true;
+    renderList();
+  }
+
+  function openActionSheet(id) {
     var item = findItem(id);
     if (!item) return;
+    state.sheetItemId = id;
+    $('actionSheetTitle').textContent = displayTitle(item);
+    $('actionSheet').hidden = false;
+  }
+
+  function closeActionSheet() {
+    $('actionSheet').hidden = true;
+    state.sheetItemId = null;
+  }
+
+  /*
+   * Delete locally only after the backend confirms (404 = local-only).
+   * On backend failure nothing is removed and the user is told.
+   */
+  function deleteItemsByIds(ids) {
+    var items = ids.map(findItem).filter(Boolean);
+    var settings = loadBackendSettings();
+    var remoteIds = items
+      .filter(function (i) { return !i.isDemo; })
+      .map(function (i) { return i.id; });
+    var backendJob = Promise.resolve();
+    if (backendConfigured(settings) && remoteIds.length) {
+      backendJob =
+        remoteIds.length === 1
+          ? apiRequest(
+              settings,
+              'DELETE',
+              '/items/' + encodeURIComponent(remoteIds[0])
+            ).catch(function (err) {
+              if (/找不到/.test(err.message)) return null;
+              throw err;
+            })
+          : apiRequest(settings, 'POST', '/items/batch-delete', {
+              ids: remoteIds
+            });
+    }
+    return backendJob.then(function () {
+      var remove = {};
+      ids.forEach(function (id) { remove[id] = true; });
+      state.items = state.items.filter(function (i) { return !remove[i.id]; });
+      ids.forEach(function (id) { delete state.selectedIds[id]; });
+      if (state.detailId && remove[state.detailId]) {
+        state.detailId = null;
+        var dialog = $('detailDialog');
+        if (dialog && dialog.open) dialog.close();
+      }
+      saveItems();
+      renderAll();
+    });
+  }
+
+  function deleteItem(id) {
+    var item = findItem(id);
+    if (!item) return Promise.resolve(false);
     if (
       !window.confirm(
         '確定要刪除這篇收藏嗎？\n\n' + displayTitle(item) + '\n' + item.url
       )
-    )
-      return;
-    state.items = state.items.filter(function (i) {
-      return i.id !== id;
-    });
-    if (state.reviewPickId === id) state.reviewPickId = null;
-    saveItems();
-    renderAll();
-    // Also delete on the backend, otherwise the next auto-sync would
-    // pull the deleted post back. A 404 just means it was local-only.
-    var settings = loadBackendSettings();
-    if (backendConfigured(settings) && !item.isDemo) {
-      apiRequest(
-        settings,
-        'DELETE',
-        '/items/' + encodeURIComponent(item.id)
-      ).catch(function (err) {
-        if (!/找不到/.test(err.message)) {
-          setFeedback(
-            'syncFeedback',
-            '本機已刪除，但後端刪除失敗（' +
-              err.message +
-              '），下次同步可能被拉回來。',
-            true
-          );
-        }
+    ) return Promise.resolve(false);
+    return deleteItemsByIds([id])
+      .then(function () { return true; })
+      .catch(function (err) {
+        window.alert('刪除失敗（後端：' + err.message + '），收藏保留。');
+        return false;
       });
-    }
   }
 
+  function batchDeleteSelected() {
+    var ids = Object.keys(state.selectedIds).filter(function (id) {
+      return state.selectedIds[id] && findItem(id);
+    });
+    if (!ids.length) return;
+    if (!window.confirm('確定要刪除選取的 ' + ids.length + ' 篇收藏嗎？此動作無法復原。'))
+      return;
+    var btn = $('batchDeleteBtn');
+    btn.disabled = true;
+    btn.textContent = '刪除中…';
+    deleteItemsByIds(ids)
+      .then(function () {
+        exitSelectMode();
+        setFeedback('listFeedback', '已刪除 ' + ids.length + ' 篇收藏。', false);
+      })
+      .catch(function (err) {
+        btn.disabled = false;
+        btn.textContent = '刪除所選';
+        setFeedback(
+          'listFeedback',
+          '批次刪除失敗（後端：' + err.message + '），收藏保留。',
+          true
+        );
+      });
+  }
+
+
+  var suppressCardClickUntil = 0;
+
   function handleCardAction(event) {
+    if (Date.now() < suppressCardClickUntil) return;
     var tagBtn = event.target.closest('[data-tag]');
     if (tagBtn) {
       $('filterTag').value = tagBtn.getAttribute('data-tag');
@@ -605,8 +829,10 @@
     if (!btn) return;
     var id = btn.getAttribute('data-id');
     var action = btn.getAttribute('data-action');
-    if (action === 'detail') openDetail(id);
-    else if (action === 'reviewed') markReviewed(id);
+    if (action === 'detail') {
+      if (state.selectMode) toggleSelected(id);
+      else openDetail(id);
+    }
     else if (action === 'advance') advanceStatus(id);
     else if (action === 'edit') openEdit(id);
     else if (action === 'delete') deleteItem(id);
@@ -625,27 +851,210 @@
     else dialog.setAttribute('open', '');
   }
 
+
+  /* ---------- download media (no external plugin needed) ---------- */
+
+  function triggerDownload(blob, filename) {
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+  }
+
+  function fetchAsFile(url, filename) {
+    return fetch(url, { referrerPolicy: 'no-referrer' }).then(function (res) {
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res.blob();
+    }).then(function (blob) {
+      return new File([blob], filename, {
+        type: blob.type || 'application/octet-stream'
+      });
+    });
+  }
+
+  /*
+   * Save one media file. On iOS, the share sheet is the reliable path to
+   * Photos （儲存影像）; elsewhere a blob download. Cross-origin failures
+   * fall back to opening the original for long-press save.
+   */
+  function saveMediaFile(url, filename) {
+    return fetchAsFile(url, filename).then(function (file) {
+      if (
+        navigator.canShare &&
+        navigator.canShare({ files: [file] }) &&
+        /iPhone|iPad|iPod/.test(navigator.userAgent)
+      ) {
+        return navigator.share({ files: [file] }).then(function () {
+          return 'shared';
+        }).catch(function (err) {
+          if (err && err.name === 'AbortError') return 'cancelled';
+          triggerDownload(file, filename);
+          return 'downloaded';
+        });
+      }
+      triggerDownload(file, filename);
+      return 'downloaded';
+    }).catch(function () {
+      window.open(url, '_blank', 'noopener');
+      return 'opened';
+    });
+  }
+
+  function downloadDetailMedia(item, which) {
+    var images = Core.itemImages(item);
+    var videoUrl = Core.itemVideoUrl(item);
+    if (which === 'video') {
+      if (!videoUrl) return;
+      setFeedback('detailFeedback', '準備下載影片…', false);
+      saveMediaFile(
+        videoUrl,
+        Core.downloadFilename(item, 0, videoUrl, 'video')
+      ).then(function (how) {
+        setFeedback(
+          'detailFeedback',
+          how === 'opened'
+            ? '無法直接下載，已開啟影片原檔，可長按或用分享儲存。'
+            : '影片已準備好。',
+          how === 'opened'
+        );
+      });
+      return;
+    }
+    if (!images.length) return;
+    if (which === 'current') {
+      var index = Math.min(state.detailImageIndex, images.length - 1);
+      setFeedback('detailFeedback', '準備下載照片…', false);
+      saveMediaFile(
+        images[index],
+        Core.downloadFilename(item, index, images[index], 'image')
+      ).then(function (how) {
+        setFeedback(
+          'detailFeedback',
+          how === 'opened'
+            ? '無法直接下載，已開啟原圖，請長按圖片儲存。'
+            : how === 'cancelled' ? '' : '照片已準備好。',
+          how === 'opened'
+        );
+      });
+      return;
+    }
+    // all images
+    setFeedback('detailFeedback', '準備下載全部 ' + images.length + ' 張照片…', false);
+    var files = [];
+    var chain = Promise.resolve();
+    images.forEach(function (url, i) {
+      chain = chain.then(function () {
+        return fetchAsFile(url, Core.downloadFilename(item, i, url, 'image'))
+          .then(function (file) { files.push(file); })
+          .catch(function () { /* counted below */ });
+      });
+    });
+    chain.then(function () {
+      if (!files.length) {
+        window.open(images[0], '_blank', 'noopener');
+        setFeedback(
+          'detailFeedback',
+          '無法直接下載，已開啟第一張原圖，請長按儲存；其餘照片滑動後逐張下載。',
+          true
+        );
+        return;
+      }
+      if (
+        navigator.canShare &&
+        navigator.canShare({ files: files }) &&
+        /iPhone|iPad|iPod/.test(navigator.userAgent)
+      ) {
+        navigator.share({ files: files }).then(function () {
+          setFeedback('detailFeedback', '已開啟分享，可選「儲存影像」存入相簿。', false);
+        }).catch(function (err) {
+          if (err && err.name === 'AbortError') {
+            setFeedback('detailFeedback', '', false);
+            return;
+          }
+          files.forEach(function (file, i) {
+            setTimeout(function () { triggerDownload(file, file.name); }, i * 350);
+          });
+          setFeedback('detailFeedback', '開始下載 ' + files.length + ' 張照片。', false);
+        });
+        return;
+      }
+      files.forEach(function (file, i) {
+        setTimeout(function () { triggerDownload(file, file.name); }, i * 350);
+      });
+      setFeedback(
+        'detailFeedback',
+        '開始下載 ' + files.length + ' 張照片' +
+          (files.length < images.length
+            ? '（' + (images.length - files.length) + ' 張抓不到，可滑到該張長按儲存）'
+            : '') + '。',
+        files.length < images.length
+      );
+    });
+  }
+
+  function detailMediaHtml(item) {
+    var images = Core.itemImages(item);
+    if (!images.length) return '';
+    if (images.length === 1) {
+      return (
+        '<img class="detail-preview" src="' + escapeHtml(images[0]) +
+        '" alt="" referrerpolicy="no-referrer" onerror="this.remove()" />'
+      );
+    }
+    var slides = images.map(function (url, i) {
+      return (
+        '<div class="carousel-slide"><img src="' + escapeHtml(url) +
+        '" alt="第 ' + (i + 1) + ' 張" loading="' + (i ? 'lazy' : 'eager') +
+        '" referrerpolicy="no-referrer" onerror="this.remove()" /></div>'
+      );
+    }).join('');
+    var dots = images.map(function (_, i) {
+      return '<span class="carousel-dot' + (i === 0 ? ' active' : '') + '"></span>';
+    }).join('');
+    return (
+      '<div class="detail-carousel" id="detailCarousel">' + slides + '</div>' +
+      '<div class="carousel-meta"><span id="carouselCount">1/' + images.length +
+      '</span><span class="carousel-dots" id="carouselDots">' + dots + '</span></div>'
+    );
+  }
+
+  function bindDetailCarousel(item) {
+    state.detailImageIndex = 0;
+    var track = $('detailCarousel');
+    if (!track) return;
+    var total = Core.itemImages(item).length;
+    track.addEventListener('scroll', function () {
+      var index = Math.round(track.scrollLeft / Math.max(1, track.clientWidth));
+      index = Math.max(0, Math.min(total - 1, index));
+      if (index === state.detailImageIndex) return;
+      state.detailImageIndex = index;
+      var count = $('carouselCount');
+      if (count) count.textContent = (index + 1) + '/' + total;
+      Array.from(document.querySelectorAll('#carouselDots .carousel-dot'))
+        .forEach(function (dot, i) {
+          dot.classList.toggle('active', i === index);
+        });
+    }, { passive: true });
+  }
+
   function renderDetail(item) {
     var keyPoints = (item.keyPoints || [])
       .map(function (point) {
         return '<li>' + escapeHtml(point) + '</li>';
       })
       .join('');
-    var categoryOptions = [''].concat(Core.CATEGORIES).map(function (name) {
-      return (
-        '<option value="' + escapeHtml(name) + '"' +
-        (item.collection === name ? ' selected' : '') + '>' +
-        escapeHtml(name || '未分類') + '</option>'
-      );
-    }).join('');
+    var categoryOptions = categoryOptionsHtml(item.collection);
     var captionText =
       item.caption && item.caption !== item.aiSummary ? item.caption : '';
     var captionExcerpt = Core.excerptText(captionText, 320);
+    var images = Core.itemImages(item);
+    var videoUrl = Core.itemVideoUrl(item);
     $('detailContent').innerHTML =
-      (item.previewUrl
-        ? '<img class="detail-preview" src="' + escapeHtml(item.previewUrl) +
-          '" alt="" referrerpolicy="no-referrer" onerror="this.remove()" />'
-        : '') +
+      detailMediaHtml(item) +
       '<div class="card-badges">' +
       (item.collection
         ? '<span class="badge badge-category">' + escapeHtml(item.collection) + '</span>'
@@ -689,6 +1098,29 @@
           ? '<p class="hint detail-fetch-hint">' +
             escapeHtml(item.fetchError) + '</p>'
           : '') +
+      (images.length || videoUrl
+        ? '<div class="detail-actions download-actions">' +
+          (images.length
+            ? '<button type="button" class="btn btn-ghost btn-small" data-detail-action="download-current">下載這張照片</button>' +
+              (images.length > 1
+                ? '<button type="button" class="btn btn-ghost btn-small" data-detail-action="download-all">下載全部照片（' + images.length + ' 張）</button>'
+                : '')
+            : '') +
+          (videoUrl
+            ? '<button type="button" class="btn btn-ghost btn-small" data-detail-action="download-video">下載影片</button>'
+            : '') +
+          '</div>'
+        : '') +
+      '<p id="detailFeedback" class="feedback" role="status" aria-live="polite"></p>' +
+      '<form id="detailEditForm" class="detail-edit">' +
+      '<label class="field"><span>標題</span><input id="detailTitleInput" type="text" value="' +
+      escapeHtml(item.title || '') + '" /></label>' +
+      '<label class="field"><span>分類</span><select id="detailCollection">' +
+      categoryOptions + '</select></label>' +
+      '<label class="field"><span>備註</span><textarea id="detailNotes" rows="3">' +
+      escapeHtml(item.notes || '') + '</textarea></label>' +
+      '<button class="btn btn-ghost btn-small" type="submit">儲存修改</button>' +
+      '</form>' +
       '<details class="disclosure detail-more"><summary>更多操作</summary>' +
       '<div class="detail-actions">' +
       '<a class="btn btn-primary btn-small" href="' + escapeHtml(item.url) +
@@ -700,17 +1132,9 @@
       '<button type="button" class="btn btn-ghost btn-small btn-danger" data-detail-action="delete">刪除</button>' +
       '</div>' +
       '<p class="hint">截圖會自動壓縮；影片／音訊上限 25MB。分析需已設定後端。</p>' +
-      '<p id="detailFeedback" class="feedback" role="status" aria-live="polite"></p>' +
-      '<form id="detailEditForm" class="detail-edit">' +
-      '<label class="field"><span>標題</span><input id="detailTitleInput" type="text" value="' +
-      escapeHtml(item.title || '') + '" /></label>' +
-      '<label class="field"><span>分類</span><select id="detailCollection">' +
-      categoryOptions + '</select></label>' +
-      '<label class="field"><span>備註</span><textarea id="detailNotes" rows="3">' +
-      escapeHtml(item.notes || '') + '</textarea></label>' +
-      '<button class="btn btn-ghost btn-small" type="submit">儲存修改</button>' +
-      '</form></details>';
+      '</details>';
 
+    bindDetailCarousel(item);
     $('detailEditForm').addEventListener('submit', function (event) {
       event.preventDefault();
       item.title = $('detailTitleInput').value.trim();
@@ -937,6 +1361,7 @@
     $('editTitleInput').value = item.title || '';
     $('editNotes').value = item.notes || '';
     $('editTags').value = (item.tags || []).join(', ');
+    $('editCollection').innerHTML = categoryOptionsHtml(item.collection || '');
     $('editCollection').value = item.collection || '';
     $('editStatus').value = item.status;
     $('editPriority').value = item.priority;
@@ -945,9 +1370,7 @@
       '加入：' +
       formatDate(item.createdAt) +
       ' · 更新：' +
-      formatDate(item.updatedAt) +
-      ' · 上次回顧：' +
-      formatDate(item.lastReviewedAt);
+      formatDate(item.updatedAt);
     var dialog = $('editDialog');
     if (typeof dialog.showModal === 'function') dialog.showModal();
     else dialog.setAttribute('open', '');
@@ -1187,6 +1610,13 @@
             }
           }
         );
+        if (
+          item.mediaUrls && item.mediaUrls.length &&
+          JSON.stringify(item.mediaUrls) !== JSON.stringify(existing.mediaUrls || [])
+        ) {
+          existing.mediaUrls = item.mediaUrls;
+          changed = true;
+        }
         if (item.tags && item.tags.length) {
           var merged = existing.tags.slice();
           item.tags.forEach(function (t) {
@@ -1269,6 +1699,11 @@
       changed = true;
     }
     if (!item.caption && result.caption) { item.caption = result.caption; changed = true; }
+    if (result.mediaUrls && result.mediaUrls.length &&
+        JSON.stringify(result.mediaUrls) !== JSON.stringify(item.mediaUrls || [])) {
+      item.mediaUrls = Core.normalizeMediaUrls(result.mediaUrls);
+      changed = true;
+    }
     if (!item.mediaType && result.mediaType) {
       item.mediaType = result.mediaType;
       changed = true;
@@ -1485,8 +1920,40 @@
     });
   }
 
+  function pullCategories(settings) {
+    return apiRequest(settings, 'GET', '/categories').then(function (data) {
+      var remote = Core.normalizeCustomCategories(data.categories || []);
+      var merged = Core.normalizeCustomCategories(
+        state.customCategories.concat(remote)
+      );
+      if (JSON.stringify(merged) !== JSON.stringify(state.customCategories)) {
+        state.customCategories = merged;
+        saveCustomCategories();
+      }
+      return remote;
+    }).catch(function () { return []; });
+  }
+
+  function pushCategories(settings) {
+    return pullCategories(settings).then(function (remote) {
+      var missing = state.customCategories.filter(function (name) {
+        return remote.indexOf(name) === -1;
+      });
+      var chain = Promise.resolve();
+      missing.forEach(function (name) {
+        chain = chain.then(function () {
+          return apiRequest(settings, 'POST', '/categories', { name: name })
+            .catch(function () {});
+        });
+      });
+      return chain;
+    });
+  }
+
   function pullFromBackend(settings) {
-    return fetchRemoteItems(settings).then(function (remoteItems) {
+    return pullCategories(settings).then(function () {
+      return fetchRemoteItems(settings);
+    }).then(function (remoteItems) {
       var merged = Core.mergeItems(state.items, remoteItems);
       state.items = merged.items;
       saveItems();
@@ -1496,7 +1963,9 @@
   }
 
   function pushToBackend(settings) {
-    return fetchRemoteItems(settings).then(function (remoteItems) {
+    return pushCategories(settings).then(function () {
+      return fetchRemoteItems(settings);
+    }).then(function (remoteItems) {
       var remoteByKey = {};
       remoteItems.forEach(function (item) {
         remoteByKey[Core.dedupeKey(item.url)] = item;
@@ -1813,7 +2282,7 @@
         showShareBanner(
           '已收藏：' +
             displayTitle(result.item) +
-            '。之後可在下方編輯標籤、分類與回顧日期。',
+            '。之後可在詳情編輯標籤與分類。',
           false
         );
       }
@@ -1898,12 +2367,14 @@
       if (!item) return;
       var action = btn.getAttribute('data-detail-action');
       if (action === 'reanalyze') reanalyzeItem(item);
+      else if (action === 'download-current') downloadDetailMedia(item, 'current');
+      else if (action === 'download-all') downloadDetailMedia(item, 'all');
+      else if (action === 'download-video') downloadDetailMedia(item, 'video');
       else if (action === 'edit') {
         $('detailDialog').close();
         openEdit(item.id);
       } else if (action === 'delete') {
         deleteItem(item.id);
-        if (!findItem(item.id)) $('detailDialog').close();
       }
     });
     $('detailContent').addEventListener('change', function (event) {
@@ -1945,21 +2416,63 @@
       state.activeCategory = $('filterCollection').value;
     });
     $('itemList').addEventListener('click', handleCardAction);
-    $('reviewPick').addEventListener('click', handleCardAction);
-    $('dueList').addEventListener('click', handleCardAction);
-
-    $('pickReviewBtn').addEventListener('click', function () {
-      var pick =
-        Core.pickReviewCandidate(state.items, {
-          excludeId: state.reviewPickId
-        }) || Core.pickReviewCandidate(state.items, {});
-      state.reviewPickId = pick ? pick.id : null;
-      renderReviewPick();
-      if (!pick) {
-        $('reviewPick').innerHTML =
-          '<p class="hint">目前沒有可回顧的收藏（可能都已封存，或收藏庫是空的）。</p>';
-      }
+    // Long-press a card -> action sheet (delete / multi-select).
+    (function () {
+      var timer = null;
+      var startX = 0;
+      var startY = 0;
+      var list = $('itemList');
+      list.addEventListener('pointerdown', function (event) {
+        var card = event.target.closest('[data-card-id]');
+        if (!card || state.selectMode) return;
+        startX = event.clientX;
+        startY = event.clientY;
+        clearTimeout(timer);
+        timer = setTimeout(function () {
+          suppressCardClickUntil = Date.now() + 600;
+          openActionSheet(card.getAttribute('data-card-id'));
+        }, 500);
+      });
+      list.addEventListener('pointermove', function (event) {
+        if (
+          Math.abs(event.clientX - startX) > 10 ||
+          Math.abs(event.clientY - startY) > 10
+        ) clearTimeout(timer);
+      });
+      ['pointerup', 'pointercancel', 'pointerleave'].forEach(function (name) {
+        list.addEventListener(name, function () { clearTimeout(timer); });
+      });
+      list.addEventListener('contextmenu', function (event) {
+        if (event.target.closest('[data-card-id]')) event.preventDefault();
+      });
+    })();
+    $('selectCancelBtn').addEventListener('click', exitSelectMode);
+    $('batchDeleteBtn').addEventListener('click', batchDeleteSelected);
+    $('selectAllBtn').addEventListener('click', function () {
+      var list = currentFilteredItems();
+      var allSelected = list.length && list.every(function (i) {
+        return state.selectedIds[i.id];
+      });
+      list.forEach(function (i) {
+        if (allSelected) delete state.selectedIds[i.id];
+        else state.selectedIds[i.id] = true;
+      });
+      renderList();
     });
+    $('actionSheet').addEventListener('click', function (event) {
+      if (event.target.closest('[data-sheet-close]')) {
+        closeActionSheet();
+        return;
+      }
+      var btn = event.target.closest('[data-sheet-action]');
+      if (!btn) return;
+      var id = state.sheetItemId;
+      var action = btn.getAttribute('data-sheet-action');
+      closeActionSheet();
+      if (action === 'delete' && id) deleteItem(id);
+      else if (action === 'select' && id) enterSelectMode(id);
+    });
+
 
     $('loadDemoBtn').addEventListener('click', function () {
       var existingKeys = {};
@@ -2000,7 +2513,6 @@
       )
         return;
       state.items = [];
-      state.reviewPickId = null;
       saveItems();
       renderAll();
       setFeedback('backupFeedback', '已清除全部資料。', false);

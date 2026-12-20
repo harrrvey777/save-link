@@ -44,29 +44,6 @@
         hidden
       ></div>
 
-      <details class="disclosure secondary-tools">
-        <summary>回顧工具</summary>
-      <!-- Due reminders (only shown when something is due) -->
-      <section class="due-card" id="duePanel" aria-label="到期回顧" hidden>
-        <h3>到期回顧</h3>
-        <ul id="dueList" class="due-list"></ul>
-      </section>
-
-      <!-- Review pick -->
-      <section class="review-card" aria-label="今日回顧">
-        <div class="review-head">
-          <div>
-            <h3>今日回顧</h3>
-            <p class="hint">抽一篇被遺忘的收藏，重新看它一眼。</p>
-          </div>
-          <button id="pickReviewBtn" class="btn btn-ghost" type="button">
-            抽一篇
-          </button>
-        </div>
-        <div id="reviewPick"></div>
-      </section>
-
-      </details>
 
       <!-- Collection -->
       <section aria-labelledby="listTitle" class="collection">
@@ -188,6 +165,13 @@
           <p class="hint">示範資料會標明「示範」，可隨時一鍵移除。</p>
         </div>
 
+        <div id="selectBar" class="select-bar" hidden>
+          <span id="selectCount" class="select-count">已選 0 篇</span>
+          <button id="selectAllBtn" class="btn btn-ghost btn-small" type="button">全選</button>
+          <button id="selectCancelBtn" class="btn btn-ghost btn-small" type="button">取消</button>
+          <button id="batchDeleteBtn" class="btn btn-ghost btn-small btn-danger" type="button">刪除所選</button>
+        </div>
+        <p id="listFeedback" class="feedback" role="status" aria-live="polite"></p>
         <div id="itemList" class="item-list"></div>
       </section>
 
@@ -458,6 +442,17 @@
     <footer class="wrap app-footer">
       <p>Save Link — 開源、無追蹤、資料不出你的瀏覽器。</p>
     </footer>
+
+    <!-- Long-press action sheet -->
+    <div id="actionSheet" class="action-sheet" hidden>
+      <div class="action-sheet-backdrop" data-sheet-close></div>
+      <div class="action-sheet-panel" role="menu" aria-label="收藏操作">
+        <p id="actionSheetTitle" class="action-sheet-title"></p>
+        <button type="button" class="action-sheet-btn" data-sheet-action="select">多選刪除</button>
+        <button type="button" class="action-sheet-btn danger" data-sheet-action="delete">刪除這篇</button>
+        <button type="button" class="action-sheet-btn" data-sheet-action="cancel">取消</button>
+      </div>
+    </div>
 
     <!-- Detail dialog -->
     <dialog id="detailDialog" aria-labelledby="detailTitle">
