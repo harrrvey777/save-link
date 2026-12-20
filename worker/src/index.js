@@ -25,6 +25,8 @@
  *   POST   /items/:id/upload    -> screenshot/video/audio fallback (auth,
  *                                  multipart form field: file)
  *   POST   /upload              -> same, creates/finds item from url field
+ *   POST   /pair/create         -> one-time pairing code (auth, 30 min)
+ *   POST   /pair/claim          -> exchange code for token (no auth)
  *   POST   /items also schedules background enrichment (waitUntil):
  *   caption/author/preview, Whisper transcript for reachable video, and
  *   Workers AI summary/key points/auto-category. Restricted posts that
@@ -78,6 +80,16 @@ export function ensureSchema(env) {
           review_date TEXT NOT NULL DEFAULT '',
           source TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL, last_reviewed_at TEXT NOT NULL DEFAULT ''
+        )`
+      ).run();
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS pairing_codes (
+          id INTEGER PRIMARY KEY,
+          code_hash TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          used_at TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL
         )`
       ).run();
       for (const [column, definition] of Object.entries(NEW_COLUMNS)) {
@@ -1734,6 +1746,86 @@ async function reanalyzeItem(request, env, id, fetchImpl) {
   return json({ item });
 }
 
+
+/* ---------- one-time pairing code ---------- */
+
+const PAIR_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const PAIR_TTL_MS = 30 * 60 * 1000;
+const PAIR_MAX_ATTEMPTS = 5;
+
+export function normalizePairCode(raw) {
+  return String(raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+function generatePairCode() {
+  const bytes = new Uint8Array(10);
+  crypto.getRandomValues(bytes);
+  return [...bytes].map((b) => PAIR_ALPHABET[b % PAIR_ALPHABET.length]).join('');
+}
+
+async function hashPairCode(code) {
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(normalizePairCode(code))
+  );
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function hashesEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+async function createPairCode(env) {
+  const code = generatePairCode();
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + PAIR_TTL_MS).toISOString();
+  // Single-row table: replacing it invalidates any previous unused code.
+  await env.DB.prepare(
+    `INSERT OR REPLACE INTO pairing_codes
+       (id, code_hash, expires_at, attempts, used_at, created_at)
+     VALUES (1, ?, ?, 0, '', ?)`
+  )
+    .bind(await hashPairCode(code), expiresAt, now.toISOString())
+    .run();
+  return json({ code, expiresAt });
+}
+
+async function claimPairCode(request, env) {
+  const invalid = () =>
+    json({ error: '配對碼無效或已過期，請重新取得配對碼' }, 401);
+  let body = null;
+  try {
+    body = await request.json();
+  } catch {
+    return invalid();
+  }
+  const code = normalizePairCode(body && body.code);
+  if (!code) return invalid();
+  const row = await env.DB.prepare(
+    'SELECT * FROM pairing_codes WHERE id = 1'
+  ).first();
+  if (!row || row.used_at) return invalid();
+  if (Number(row.attempts || 0) >= PAIR_MAX_ATTEMPTS) return invalid();
+  if (new Date(row.expires_at).getTime() <= Date.now()) return invalid();
+  if (!hashesEqual(await hashPairCode(code), String(row.code_hash || ''))) {
+    await env.DB.prepare(
+      'UPDATE pairing_codes SET attempts = attempts + 1 WHERE id = 1'
+    ).run();
+    return invalid();
+  }
+  await env.DB.prepare(
+    'UPDATE pairing_codes SET used_at = ? WHERE id = 1'
+  )
+    .bind(new Date().toISOString())
+    .run();
+  return json({ token: String(env.API_TOKEN), backendUrl: new URL(request.url).origin });
+}
+
 export async function handleRequest(request, env, fetchImpl = fetch, ctx = null) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, '') || '/';
@@ -1757,6 +1849,9 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
     );
   }
   await ensureSchema(env);
+  if (path === '/pair/claim' && request.method === 'POST') {
+    return claimPairCode(request, env);
+  }
   if (!isAuthorized(request, env)) {
     return json(
       { error: '未授權：需要正確的 Authorization: Bearer <token>' },
@@ -1764,6 +1859,9 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
     );
   }
 
+  if (path === '/pair/create' && request.method === 'POST') {
+    return createPairCode(env);
+  }
   if (path === '/media/resolve' && request.method === 'POST') {
     return resolveMedia(request, env, fetchImpl);
   }
