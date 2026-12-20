@@ -1,9 +1,19 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#201c16"/>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#201d19"/>
+      <stop offset="1" stop-color="#6e361c"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#bg)"/>
   <!-- bookmark -->
-  <path d="M176 96h160a24 24 0 0 1 24 24v296l-104-76-104 76V120a24 24 0 0 1 24-24z"
+  <path d="M196 96h120a28 28 0 0 1 28 28v304l-88-76-88 76V124a28 28 0 0 1 28-28z"
         fill="#faf8f4"/>
-  <!-- check mark -->
-  <path d="M206 238l36 36 66-72" fill="none" stroke="#a34d26"
-        stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- link -->
+  <g fill="none" stroke="#a34d26" stroke-width="16" stroke-linecap="round">
+    <rect x="196" y="196" width="112" height="60" rx="30"
+          transform="rotate(-45 252 226)"/>
+    <rect x="232" y="232" width="112" height="60" rx="30"
+          transform="rotate(-45 288 262)"/>
+  </g>
 </svg>
