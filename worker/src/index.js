@@ -25,6 +25,7 @@
  *                           200 { results: [{ url, ok, media, title,
  *                                             summary, author, error }] }
  *   POST   /items/:id/reanalyze -> re-fetch + AI summary/category (auth)
+ *   POST   /items/repair-stale  -> re-enrich stuck fetching/analyzing (auth)
  *   POST   /items/:id/upload    -> screenshot/video/audio fallback (auth,
  *                                  multipart form field: file)
  *   POST   /upload              -> same, creates/finds item from url field
@@ -65,7 +66,8 @@ const NEW_COLUMNS = {
   analysis_status: "TEXT NOT NULL DEFAULT 'pending'",
   media_type: "TEXT NOT NULL DEFAULT ''",
   fetch_error: "TEXT NOT NULL DEFAULT ''",
-  media_urls: "TEXT NOT NULL DEFAULT '[]'"
+  media_urls: "TEXT NOT NULL DEFAULT '[]'",
+  enrich_started_at: "TEXT NOT NULL DEFAULT ''"
 };
 const schemaReadyByEnv = new WeakMap();
 export function ensureSchema(env) {
@@ -314,7 +316,7 @@ export function normalizeMediaUrls(input) {
     let key = url;
     try {
       const parsed = new URL(url);
-      key = parsed.hostname + parsed.pathname;
+      key = parsed.pathname;
     } catch { /* data URL */ }
     if (seen.has(key)) continue;
     seen.add(key);
@@ -355,6 +357,7 @@ function rowToItem(row) {
     analysisStatus: row.analysis_status || 'pending',
     mediaType: row.media_type || '',
     fetchError: row.fetch_error || '',
+    enrichStartedAt: row.enrich_started_at || '',
     isDemo: false
   };
 }
@@ -446,7 +449,8 @@ function unescapeMediaText(text) {
     .replace(/\\\//g, '/')
     .replace(/&amp;/gi, '&')
     .replace(/&#0?38;/g, '&')
-    .replace(/&quot;/gi, '"');
+    .replace(/&quot;/gi, '"')
+    .replace(/\\"/g, '"');
 }
 
 function mediaTypeOf(url) {
@@ -497,40 +501,44 @@ function bestCandidate(candidates) {
  */
 export function extractMediaFromHtml(html) {
   const text = unescapeMediaText(html);
-  const structured = [];
-
-  const collect = (re, type) => {
-    let match;
-    while ((match = re.exec(text))) {
-      const best = bestCandidate(parseCandidates(match[1]));
-      if (best) {
-        structured.push({
-          url: best.url,
-          type,
-          width: best.width || undefined,
-          height: best.height || undefined
-        });
-      }
-    }
+  // Entries carry document position + source priority so carousel order
+  // is preserved while the highest-quality copy of each file wins.
+  // IG carousel: carousel_media[] / edge_sidecar_to_children edges, each
+  // child with image_versions2.candidates or display_resources/display_url
+  // (video children: video_versions / video_url). Threads carousel_media
+  // uses the same image_versions2 schema. Logged-in pages embed this JSON
+  // quote-escaped inside __bbox/data-sjs — unescapeMediaText normalizes it.
+  const entries = [];
+  const push = (url, type, pos, priority, width, height) => {
+    if (!url) return;
+    if (/profile_pic/i.test(url)) return; // avatar, not post media
+    entries.push({
+      url,
+      type,
+      pos,
+      priority,
+      width: width || undefined,
+      height: height || undefined
+    });
   };
-  collect(/"image_versions2"\s*:\s*\{\s*"candidates"\s*:\s*\[([^\]]*)\]/g, 'image');
-  collect(/"display_resources"\s*:\s*\[([^\]]*)\]/g, 'image');
-  collect(/"video_versions"\s*:\s*\[([^\]]*)\]/g, 'video');
 
-  const thumbRe =
-    /"(?:thumbnail_url|preview_url|poster_url|image_url)"\s*:\s*"([^"]+)"/g;
-  let thumbMatch;
-  while ((thumbMatch = thumbRe.exec(text))) {
-    structured.push({ url: thumbMatch[1], type: 'image' });
+  const structuredRe =
+    /"(image_versions2|display_resources|video_versions)"\s*:\s*(?:\{\s*"candidates"\s*:\s*)?\[([^\]]*)\]/g;
+  let match;
+  while ((match = structuredRe.exec(text))) {
+    const type = match[1] === 'video_versions' ? 'video' : 'image';
+    const best = bestCandidate(parseCandidates(match[2]));
+    if (best) push(best.url, type, match.index, 3, best.width, best.height);
   }
 
-  const displayRe = /"display_url"\s*:\s*"([^"]+)"/g;
-  let displayMatch;
-  while ((displayMatch = displayRe.exec(text))) {
-    structured.push({ url: displayMatch[1], type: 'image' });
+  const singleRe =
+    /"(display_url|video_url|thumbnail_url|preview_url|poster_url|image_url)"\s*:\s*"([^"]+)"/g;
+  while ((match = singleRe.exec(text))) {
+    const type = match[1] === 'video_url' ? 'video' : 'image';
+    push(match[2], type, match.index, match[1] === 'display_url' ? 2 : 1);
   }
 
-  let media = structured;
+  let media = entries;
   const needsOgFallback =
     media.length === 0 ||
     !media.some((m) => m.type === 'image') ||
@@ -545,39 +553,81 @@ export function extractMediaFromHtml(html) {
     while ((m = metaRe.exec(text))) {
       ogMedia.push({
         url: m[2],
-        type: /video|stream/.test(m[1]) ? 'video' : mediaTypeOf(m[2])
+        type: /video|stream/.test(m[1]) ? 'video' : mediaTypeOf(m[2]),
+        pos: m.index,
+        priority: 0
       });
     }
     while ((m = metaReAlt.exec(text))) {
       ogMedia.push({
         url: m[1],
-        type: /video|stream/.test(m[2]) ? 'video' : mediaTypeOf(m[1])
+        type: /video|stream/.test(m[2]) ? 'video' : mediaTypeOf(m[1]),
+        pos: m.index,
+        priority: 0
       });
     }
-    // Keep structured media first; og tags only fill the missing kind
-    // (e.g. a reel's og:image cover when only video_versions parsed).
+    // og tags only fill a missing kind (e.g. a reel's og:image cover when
+    // only video_versions parsed, or the single og:image of a shell page).
     for (const candidate of ogMedia) {
-      if (!media.some((m) => m.type === candidate.type)) media.push(candidate);
+      if (!media.some((entry) => entry.type === candidate.type)) {
+        media = [...media, candidate];
+      }
     }
   }
 
-  const seen = new Set();
-  const out = [];
-  for (const item of media) {
-    if (!item.url || !isAllowedMediaUrl(item.url)) continue;
+  return dedupeMedia(media);
+}
+
+/*
+ * Dedupe media by CDN pathname (signed query strings differ between
+ * copies of the same file), keeping the highest-priority copy at the
+ * earliest position it appeared. Filters to Meta CDN hosts, caps count.
+ */
+export function dedupeMedia(media) {
+  const byKey = new Map();
+  for (const item of media || []) {
+    if (!item || !item.url || !isAllowedMediaUrl(item.url)) continue;
     let key;
     try {
       const parsed = new URL(item.url);
-      key = parsed.hostname + parsed.pathname;
+      key = parsed.pathname;
     } catch {
       continue;
     }
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(item);
-    if (out.length >= MEDIA_PER_POST_MAX) break;
+    const entry = {
+      url: item.url,
+      type: item.type === 'video' ? 'video' : 'image',
+      pos: typeof item.pos === 'number' ? item.pos : Number.MAX_SAFE_INTEGER,
+      priority: item.priority || 0,
+      width: item.width || undefined,
+      height: item.height || undefined
+    };
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, entry);
+    } else {
+      const keep =
+        entry.priority > existing.priority ||
+        (entry.priority === existing.priority &&
+          (entry.width || 0) * (entry.height || 0) >
+            (existing.width || 0) * (existing.height || 0))
+          ? entry
+          : existing;
+      keep.pos = Math.min(existing.pos, entry.pos);
+      byKey.set(key, keep);
+    }
   }
-  return out;
+  return [...byKey.values()]
+    .sort((a, b) => a.pos - b.pos)
+    .slice(0, MEDIA_PER_POST_MAX)
+    .map(({ url, type, width, height }) => ({ url, type, width, height }));
+}
+
+/* Union of two media lists (anonymous + session/embed), order kept. */
+export function mergeMedia(first, second) {
+  const tag = (list, offset) =>
+    (list || []).map((m, i) => ({ ...m, pos: offset + i, priority: 2 }));
+  return dedupeMedia([...tag(first, 0), ...tag(second, 1000)]);
 }
 
 
@@ -923,8 +973,9 @@ async function fetchEmbedFallback(url, fetchImpl, timeoutMs = 10000, sessionCook
     if (!response.ok) return null;
     const html = await response.text();
     const meta = extractEmbedMetadata(html, url);
-    if (!meta.caption && !meta.previewUrl) return null;
-    return meta;
+    const media = extractMediaFromHtml(html);
+    if (!meta.caption && !meta.previewUrl && !media.length) return null;
+    return { ...meta, media };
   } catch {
     return null;
   }
@@ -1106,11 +1157,12 @@ async function fetchWithSession(url, fetchImpl, timeoutMs, sessionCookie) {
   }
   // Main page still empty: one embed attempt with the session, then stop.
   const embed = await fetchEmbedFallback(url, fetchImpl, 10000, sessionCookie);
-  if (embed && (embed.caption || embed.previewUrl)) {
+  if (embed && (embed.caption || embed.previewUrl || (embed.media || []).length)) {
     return {
-      media: embed.previewUrl
-        ? [{ url: embed.previewUrl, type: 'image' }]
-        : [],
+      media: mergeMedia(
+        embed.media || [],
+        embed.previewUrl ? [{ url: embed.previewUrl, type: 'image' }] : []
+      ),
       meta: {
         title: embed.title || meta.title,
         summary: embed.summary || meta.summary,
@@ -1161,24 +1213,30 @@ export async function fetchPostContent(
     error = fetched.error;
   }
 
-  const hasPreview = media.some((m) => m.type === 'image');
+  const imageCount = () => media.filter((m) => m.type === 'image').length;
   const rateLimited = /HTTP 429/.test(error);
-  if ((!meta.caption || !hasPreview) && !rateLimited) {
+  // A shell/og-only page yields at most one image even for a carousel
+  // post, so "caption present but <=1 image" still needs the fallbacks.
+  if ((!meta.caption || imageCount() <= 1) && !rateLimited) {
     const embed = await fetchEmbedFallback(url, fetchImpl);
     if (embed) {
       if (!meta.caption && embed.caption) meta.caption = embed.caption;
       if (!meta.title && embed.title) meta.title = embed.title;
       if (!meta.summary && embed.summary) meta.summary = embed.summary;
       if (!meta.author && embed.author) meta.author = embed.author;
-      if (!hasPreview && embed.previewUrl) {
-        media = [...media, { url: embed.previewUrl, type: 'image' }];
-      }
+      media = mergeMedia(
+        media,
+        mergeMedia(
+          embed.media || [],
+          embed.previewUrl ? [{ url: embed.previewUrl, type: 'image' }] : []
+        )
+      );
       if (meta.caption || media.length) loginWall = false;
     }
   }
 
   const cookie = normalizeSessionCookie(sessionCookie);
-  if (cookie && !meta.caption && media.length === 0 && !rateLimited) {
+  if (cookie && (!meta.caption || imageCount() <= 1) && !rateLimited) {
     const session = await fetchWithSession(url, fetchImpl, timeoutMs, cookie);
     if (session.meta) {
       if (!meta.caption && session.meta.caption)
@@ -1189,7 +1247,7 @@ export async function fetchPostContent(
       if (!meta.author && session.meta.author)
         meta.author = session.meta.author;
     }
-    if (session.media.length) media = session.media;
+    if (session.media.length) media = mergeMedia(media, session.media);
     if (meta.caption || media.length) {
       loginWall = false;
       error = '';
@@ -1526,6 +1584,31 @@ async function loadItemRow(env, id) {
   return env.DB.prepare('SELECT * FROM items WHERE id = ?').bind(id).first();
 }
 
+/* Resolve to fallback after ms so a hung stage cannot wedge enrichment
+ * in fetching/analyzing forever (waitUntil can also be killed). */
+export function withTimeout(promise, ms, fallback) {
+  let timer;
+  return Promise.race([
+    Promise.resolve(promise).finally(() => clearTimeout(timer)),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(fallback), ms);
+    })
+  ]);
+}
+
+export const STALE_ENRICH_MS = 10 * 60 * 1000;
+
+/* A row stuck in fetching/analyzing past the stale window: its enrich
+ * job died (timeout/killed/throw) and nothing will finish it. */
+export function isStaleEnrichRow(row, nowMs = Date.now()) {
+  if (!row) return false;
+  if (row.fetch_status !== 'fetching' && row.analysis_status !== 'analyzing')
+    return false;
+  const started = Date.parse(row.enrich_started_at || row.updated_at || '');
+  if (!Number.isFinite(started)) return false;
+  return nowMs - started > STALE_ENRICH_MS;
+}
+
 /*
  * Full enrichment for one saved item: fetch post page -> preview/caption/
  * media -> Whisper transcript when a reachable video is small enough ->
@@ -1540,19 +1623,49 @@ export async function enrichAndAnalyzeItem(env, id, fetchImpl = fetch, options =
   await updateItemColumns(env, id, {
     fetch_status: 'fetching',
     analysis_status: 'analyzing',
+    enrich_started_at: now,
     updated_at: now
   });
+  try {
+    return await enrichAndAnalyzeInner(env, id, item, fetchImpl, options);
+  } catch (err) {
+    // Any unexpected failure must still settle the statuses — never
+    // leave an item in fetching/analyzing forever.
+    console.error('enrich failed', id, String((err && err.message) || err));
+    try {
+      await updateItemColumns(env, id, {
+        fetch_status: item.caption || item.previewUrl ? 'partial' : 'failed',
+        analysis_status: item.aiSummary ? 'done' : 'failed',
+        fetch_error:
+          '自動抓取中斷（逾時或後端錯誤），可按重新分析再試一次',
+        updated_at: new Date().toISOString()
+      });
+    } catch {
+      /* DB itself failing: stale repair will retry on next list */
+    }
+    const settled = await loadItemRow(env, id);
+    return settled ? rowToItem(settled) : null;
+  }
+}
+
+async function enrichAndAnalyzeInner(env, id, item, fetchImpl, options) {
 
   let fetchStatus = 'failed';
   let fetchError = '';
   let media = [];
   let meta = { title: '', summary: '', author: '', caption: '' };
   if (isAllowedPostUrl(item.url)) {
-    const content = await fetchPostContent(
-      item.url,
-      fetchImpl,
-      15000,
-      env.META_SESSION_COOKIE || ''
+    const content = await withTimeout(
+      fetchPostContent(item.url, fetchImpl, 12000, env.META_SESSION_COOKIE || ''),
+      45000,
+      {
+        ok: false,
+        media: [],
+        meta: { title: '', summary: '', author: '', caption: '' },
+        loginWall: false,
+        error: '抓取逾時，平台回應太慢；可按重新分析再試一次',
+        sessionError: ''
+      }
     );
     media = content.media;
     meta = content.meta;
@@ -1573,6 +1686,14 @@ export async function enrichAndAnalyzeItem(env, id, fetchImpl = fetch, options =
     fetchStatus = item.caption || item.transcript ? 'uploaded' : 'not_applicable';
   }
 
+  if (
+    fetchStatus === 'failed' &&
+    (item.caption || item.previewUrl || (item.mediaUrls || []).length)
+  ) {
+    // A thin/failed re-fetch must not erase a previously good state.
+    fetchStatus = 'partial';
+    fetchError = fetchError || '這次重新抓取失敗，保留先前抓到的內容';
+  }
   const preview =
     (media.find((m) => m.type === 'image') || {}).url || item.previewUrl || '';
   const video = media.find((m) => m.type === 'video');
@@ -1586,22 +1707,34 @@ export async function enrichAndAnalyzeItem(env, id, fetchImpl = fetch, options =
 
   let transcript = item.transcript || '';
   if (video && !preserveSummary && env.AI) {
-    const bytes = await downloadMediaBytes(video.url, fetchImpl);
-    if (bytes) {
-      const heard = await transcribeBytes(env, bytes);
-      if (heard) transcript = heard.slice(0, 30000);
-    }
+    const heard = await withTimeout(
+      (async () => {
+        const bytes = await downloadMediaBytes(video.url, fetchImpl);
+        return bytes ? transcribeBytes(env, bytes) : '';
+      })(),
+      40000,
+      ''
+    );
+    if (heard) transcript = heard.slice(0, 30000);
   }
 
   let analysis = null;
   if (!preserveSummary) {
-    analysis = await analyzeText(env, {
-      title: item.title || meta.title,
-      author: item.author || meta.author,
-      caption,
-      transcript,
-      extraText: item.notes
-    });
+    analysis = await withTimeout(
+      analyzeText(env, {
+        title: item.title || meta.title,
+        author: item.author || meta.author,
+        caption,
+        transcript,
+        extraText: item.notes
+      }),
+      30000,
+      null
+    );
+    if (!analysis) {
+      // AI timed out: extractive fallback so the item still settles.
+      analysis = { ...extractiveAnalysis(caption || transcript), ai: false };
+    }
   }
 
   const columns = {
@@ -1610,7 +1743,9 @@ export async function enrichAndAnalyzeItem(env, id, fetchImpl = fetch, options =
     notes: item.notes || meta.summary || '',
     preview_url: preview,
     media_urls: JSON.stringify(
-      media.length ? normalizeMediaUrls(media) : item.mediaUrls || []
+      media.length
+        ? normalizeMediaUrls(mergeMedia(media, item.mediaUrls || []))
+        : item.mediaUrls || []
     ),
     caption,
     transcript,
@@ -1633,7 +1768,11 @@ export async function enrichAndAnalyzeItem(env, id, fetchImpl = fetch, options =
       columns.collection = analysis.category;
     }
   } else {
-    columns.analysis_status = item.aiSummary ? 'done' : item.analysisStatus;
+    columns.analysis_status = item.aiSummary
+      ? 'done'
+      : caption || transcript
+        ? 'partial'
+        : 'failed';
   }
   await updateItemColumns(env, id, columns);
   const updated = await loadItemRow(env, id);
@@ -1641,7 +1780,9 @@ export async function enrichAndAnalyzeItem(env, id, fetchImpl = fetch, options =
 }
 
 function scheduleEnrichment(env, id, fetchImpl, ctx, options = {}) {
-  const job = enrichAndAnalyzeItem(env, id, fetchImpl, options).catch(() => null);
+  const job = enrichAndAnalyzeItem(env, id, fetchImpl, options).catch(
+    () => null
+  );
   if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(job);
   return job;
 }
@@ -1723,11 +1864,37 @@ async function resolveMedia(request, env, fetchImpl = fetch) {
 
 /* ---------- route handlers ---------- */
 
-async function listItems(env) {
+/*
+ * Re-enrich items stuck in fetching/analyzing (dead background job).
+ * Bounded per call so a list/sync never triggers a fetch burst.
+ */
+export async function repairStaleItems(env, fetchImpl = fetch, ctx = null, rows = null) {
+  let candidates = rows;
+  if (!candidates) {
+    const { results } = await env.DB.prepare(
+      "SELECT * FROM items WHERE fetch_status = 'fetching' OR analysis_status = 'analyzing'"
+    ).all();
+    candidates = results || [];
+  }
+  const stale = candidates.filter((row) => isStaleEnrichRow(row)).slice(0, 3);
+  for (const row of stale) {
+    scheduleEnrichment(env, row.id, fetchImpl, ctx, { force: true });
+  }
+  return stale.map((row) => row.id);
+}
+
+async function listItems(env, fetchImpl = fetch, ctx = null) {
   const { results } = await env.DB.prepare(
     'SELECT * FROM items ORDER BY created_at DESC'
   ).all();
+  // Self-heal stuck enrichments whenever the app syncs.
+  await repairStaleItems(env, fetchImpl, ctx, results || []).catch(() => []);
   return json({ items: (results || []).map(rowToItem) });
+}
+
+async function repairStale(request, env, fetchImpl, ctx) {
+  const repaired = await repairStaleItems(env, fetchImpl, ctx);
+  return json({ repaired });
 }
 
 function validPreviewUrl(value) {
@@ -1942,10 +2109,27 @@ async function updateItem(request, env, id) {
 
   const sets = [];
   const values = [];
+  // Enriched fields: an empty client value (stale local copy pushed
+  // whole) must not wipe what the backend already fetched.
+  const ENRICHED = {
+    previewUrl: existing.preview_url,
+    mediaUrls: existing.media_urls,
+    aiSummary: existing.ai_summary,
+    keyPoints: existing.key_points,
+    transcript: existing.transcript,
+    caption: existing.caption,
+    mediaType: existing.media_type
+  };
   for (const [field, [column, coerce]] of Object.entries(UPDATABLE)) {
     if (body && Object.prototype.hasOwnProperty.call(body, field)) {
+      const value = coerce(body[field]);
+      const isEmpty =
+        value === '' || value === '[]' || value === null || value === undefined;
+      if (isEmpty && field in ENRICHED && ENRICHED[field] && ENRICHED[field] !== '[]') {
+        continue;
+      }
       sets.push(`${column} = ?`);
-      values.push(coerce(body[field]));
+      values.push(value);
     }
   }
   // Allow correcting the URL itself (re-parse + re-dedupe).
@@ -2552,7 +2736,10 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
   if (path === '/media/resolve' && request.method === 'POST') {
     return resolveMedia(request, env, fetchImpl);
   }
-  if (path === '/items' && request.method === 'GET') return listItems(env);
+  if (path === '/items' && request.method === 'GET')
+    return listItems(env, fetchImpl, ctx);
+  if (path === '/items/repair-stale' && request.method === 'POST')
+    return repairStale(request, env, fetchImpl, ctx);
   if (path === '/items' && request.method === 'POST')
     return createItem(request, env, fetchImpl, ctx);
   if (path === '/upload' && request.method === 'POST')
