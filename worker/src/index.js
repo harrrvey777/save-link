@@ -26,6 +26,9 @@
  *                                  multipart form field: file)
  *   POST   /upload              -> same, creates/finds item from url field
  *   POST   /pair/create         -> one-time pairing code (auth, 30 min)
+ *   GET    /session/check       -> session fetch diagnostics (auth,
+ *                                  booleans/status only, never cookie/HTML)
+ *                                  optional ?url=<post url>
  *   POST   /pair/claim          -> exchange code for token (no auth)
  *   POST   /items also schedules background enrichment (waitUntil):
  *   caption/author/preview, Whisper transcript for reachable video, and
@@ -605,16 +608,30 @@ function firstJsonString(html, patterns) {
 }
 
 function embeddedCaption(html) {
-  const caption = firstJsonString(html, [
-    /"edge_media_to_caption"\s*:\s*\{\s*"edges"\s*:\s*\[\s*\{\s*"node"\s*:\s*\{\s*"text"\s*:\s*"((?:\\.|[^"\\])*)"/,
-    /"caption"\s*:\s*\{[^{}]*?"text"\s*:\s*"((?:\\.|[^"\\])*)"/
-  ]);
-  if (caption) return caption;
+  const raw = String(html || '');
+  // Logged-in pages embed JSON inside __bbox/data-sjs script blocks where
+  // quotes are backslash-escaped (\"caption\":{\"text\":\"...\"}); try
+  // both the raw and the unescaped variant.
+  const variants = [raw];
+  if (raw.includes('\\"')) {
+    variants.push(
+      raw.replace(/\\"/g, '"').replace(/\\\\/g, '\\')
+    );
+  }
+  for (const text of variants) {
+    const caption = firstJsonString(text, [
+      /"edge_media_to_caption"\s*:\s*\{\s*"edges"\s*:\s*\[\s*\{\s*"node"\s*:\s*\{\s*"text"\s*:\s*"((?:\\.|[^"\\])*)"/,
+      /"caption"\s*:\s*\{[^{}]*?"text"\s*:\s*"((?:\\.|[^"\\])*)"/,
+      /"post_text"\s*:\s*"((?:\\.|[^"\\])*)"/
+    ]);
+    if (caption) return caption;
+  }
+  const html2 = variants[variants.length - 1];
   // Threads text posts sometimes carry the text as plaintext fragments.
   const fragments = [];
   const fragmentRe = /"plaintext"\s*:\s*"((?:\\.|[^"\\])*)"/g;
   let match;
-  while ((match = fragmentRe.exec(html)) && fragments.length < 20) {
+  while ((match = fragmentRe.exec(html2)) && fragments.length < 20) {
     const value = decodeJsonString(match[1]);
     if (value.trim()) fragments.push(value);
   }
@@ -729,7 +746,10 @@ export function extractMetadataFromHtml(html, url = '') {
     'twitter:description',
     'description'
   ]);
+  // URL author wins: on logged-in pages the first JSON username is
+  // often the viewer (the alt account), not the post author.
   const author =
+    parsePostUrl(url || '').author ||
     embeddedAuthor(text, ogTitle, url) ||
     cleanHandle(metaContent(text, ['author']));
 
@@ -843,17 +863,26 @@ async function fetchEmbedFallback(url, fetchImpl, timeoutMs = 10000, sessionCook
   const embedUrl = embedUrlForPost(url);
   if (!embedUrl) return null;
   try {
-    const headers = {
-      'User-Agent': BROWSER_UA,
-      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8'
-    };
-    if (sessionCookie) headers.Cookie = sessionCookie;
-    const response = await fetchImpl(embedUrl, {
-      headers,
-      redirect: 'follow',
-      signal: AbortSignal.timeout(timeoutMs)
-    });
+    let response;
+    if (sessionCookie) {
+      ({ response } = await fetchFollowingRedirects(
+        embedUrl,
+        fetchImpl,
+        sessionHeaders(embedUrl, sessionCookie),
+        timeoutMs
+      ));
+    } else {
+      response = await fetchImpl(embedUrl, {
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Accept:
+            'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8'
+        },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+    }
     if (!response.ok) return null;
     const html = await response.text();
     const meta = extractEmbedMetadata(html, url);
@@ -871,30 +900,155 @@ async function fetchEmbedFallback(url, fetchImpl, timeoutMs = 10000, sessionCook
  * secret. The cookie value is only ever sent to the platform as a Cookie
  * header — never returned, logged, or included in error messages.
  */
+
+/*
+ * Normalize a user-pasted Cookie header value: strip an accidental
+ * "Cookie:" prefix, surrounding quotes, and newlines. Returns '' when
+ * nothing usable remains. Never log the result.
+ */
+export function normalizeSessionCookie(raw) {
+  let value = String(raw || '').trim();
+  value = value.replace(/^cookie\s*:\s*/i, '').trim();
+  if (
+    (value.startsWith('"') && value.endsWith('"')) ||
+    (value.startsWith("'") && value.endsWith("'"))
+  ) {
+    value = value.slice(1, -1).trim();
+  }
+  value = value.replace(/[\r\n]+/g, ' ').replace(/\s*;\s*/g, '; ').trim();
+  return value;
+}
+
+/* Cookie names/format only — safe to report, contains no values. */
+export function sessionCookieInfo(raw) {
+  const original = String(raw || '');
+  const normalized = normalizeSessionCookie(original);
+  const names = normalized
+    ? normalized
+        .split(';')
+        .map((part) => part.split('=')[0].trim())
+        .filter(Boolean)
+    : [];
+  return {
+    configured: Boolean(normalized),
+    cookieNames: names,
+    hasSessionId: names.includes('sessionid'),
+    hasDsUserId: names.includes('ds_user_id'),
+    hasCsrfToken: names.includes('csrftoken'),
+    hadCookiePrefix: /^\s*cookie\s*:/i.test(original),
+    hadNewlines: /[\r\n]/.test(original.trim())
+  };
+}
+
+function sessionHeaders(url, sessionCookie) {
+  let host = '';
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    /* keep empty */
+  }
+  const headers = {
+    'User-Agent': BROWSER_UA,
+    Accept:
+      'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8',
+    'Upgrade-Insecure-Requests': '1',
+    'Sec-Fetch-Dest': 'document',
+    'Sec-Fetch-Mode': 'navigate',
+    'Sec-Fetch-Site': 'none',
+    'Sec-Fetch-User': '?1',
+    Cookie: sessionCookie
+  };
+  if (host.endsWith('instagram.com')) {
+    headers.Referer = 'https://www.instagram.com/';
+    headers['x-ig-app-id'] = '936619743392459';
+  } else if (host.endsWith('threads.com') || host.endsWith('threads.net')) {
+    headers.Referer = 'https://www.threads.com/';
+  }
+  return headers;
+}
+
+/*
+ * Follow redirects manually so the manually-set Cookie header is
+ * re-sent on every hop (threads.com -> www.threads.com). The fetch
+ * spec may drop sensitive headers on redirect, which silently turned
+ * the logged-in retry back into an anonymous shell fetch. Only
+ * IG/Threads hosts are followed; chain entries carry host+path only.
+ */
+async function fetchFollowingRedirects(url, fetchImpl, headers, timeoutMs) {
+  const chain = [];
+  let target = url;
+  for (let hop = 0; hop <= 5; hop++) {
+    const response = await fetchImpl(target, {
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    let parsed = null;
+    try {
+      parsed = new URL(target);
+    } catch {
+      /* ignore */
+    }
+    chain.push({
+      status: response.status,
+      host: parsed ? parsed.hostname : '',
+      path: parsed ? parsed.pathname : ''
+    });
+    const location = response.headers.get('location');
+    if (![301, 302, 303, 307, 308].includes(response.status) || !location) {
+      return { response, chain, finalUrl: target };
+    }
+    let next;
+    try {
+      next = new URL(location, target);
+    } catch {
+      return { response, chain, finalUrl: target };
+    }
+    if (!isAllowedPostUrl(next.toString())) {
+      return { response, chain, finalUrl: target };
+    }
+    target = next.toString();
+  }
+  throw new Error('too many redirects');
+}
+
+export function hasLoggedInMarkers(html) {
+  const text = String(html || '');
+  return (
+    /"is_logged_in"\s*:\s*true/.test(text) ||
+    /ds_user_id/.test(text) ||
+    /"viewer"\s*:\s*\{\s*"id"/.test(text) ||
+    /"current_user"\s*:\s*\{/.test(text) ||
+    /accounts\/logout|\/logout\//.test(text)
+  );
+}
+
 const SESSION_EXPIRED_ERROR =
   '登入 session 可能已過期或被平台限制，貼文文字暫時抓不到；' +
   '請更新後端 META_SESSION_COOKIE secret，或上傳截圖補齊';
 
 function isLoginWallHtml(html) {
-  return /accounts\/login|Log in to Instagram|登入.*Threads/i.test(
+  return /accounts\/login|Log in to Instagram|登入.*Threads|加入 Threads|Threads\s*[•·-]\s*登入/i.test(
     String(html || '')
   );
 }
 
+const SESSION_RESTRICTED_ERROR =
+  '已用登入 session 抓取，但該帳號仍看不到這篇貼文文字' +
+  '（可能未通過敏感內容確認、帳號年齡不足，或需追蹤作者）；' +
+  '請用小號在手機上開啟這篇確認能看，或上傳截圖補齊';
+
 async function fetchWithSession(url, fetchImpl, timeoutMs, sessionCookie) {
+  const target = cleanPostUrl(url);
   let response;
   try {
-    response = await fetchImpl(cleanPostUrl(url), {
-      headers: {
-        'User-Agent': BROWSER_UA,
-        Accept:
-          'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8',
-        Cookie: sessionCookie
-      },
-      redirect: 'follow',
-      signal: AbortSignal.timeout(timeoutMs)
-    });
+    ({ response } = await fetchFollowingRedirects(
+      target,
+      fetchImpl,
+      sessionHeaders(target, sessionCookie),
+      timeoutMs
+    ));
   } catch {
     return { media: [], meta: null, sessionError: SESSION_EXPIRED_ERROR };
   }
@@ -909,7 +1063,8 @@ async function fetchWithSession(url, fetchImpl, timeoutMs, sessionCookie) {
   if (meta.caption || media.length) {
     return { media, meta, sessionError: '' };
   }
-  if (isLoginWallHtml(html)) {
+  const loggedIn = hasLoggedInMarkers(html);
+  if (isLoginWallHtml(html) && !loggedIn) {
     return { media: [], meta, sessionError: SESSION_EXPIRED_ERROR };
   }
   // Main page still empty: one embed attempt with the session, then stop.
@@ -928,7 +1083,16 @@ async function fetchWithSession(url, fetchImpl, timeoutMs, sessionCookie) {
       sessionError: ''
     };
   }
-  return { media: [], meta, sessionError: '' };
+  // 200 but empty: distinguish "session not recognized" from "logged in
+  // but this account still cannot see the post" so the owner knows
+  // whether to refresh the cookie or fix the account's settings.
+  return {
+    media: [],
+    meta,
+    sessionError: loggedIn
+      ? SESSION_RESTRICTED_ERROR
+      : SESSION_EXPIRED_ERROR
+  };
 }
 
 /*
@@ -976,7 +1140,7 @@ export async function fetchPostContent(
     }
   }
 
-  const cookie = String(sessionCookie || '').trim();
+  const cookie = normalizeSessionCookie(sessionCookie);
   if (cookie && !meta.caption && media.length === 0 && !rateLimited) {
     const session = await fetchWithSession(url, fetchImpl, timeoutMs, cookie);
     if (session.meta) {
@@ -1015,11 +1179,20 @@ const MOBILE_UA =
 
 /* Strip share-tracking params (xmt, gwpx, igsh…) — they can trigger
  * platform rate-limit/login responses and are never needed to fetch. */
-function cleanPostUrl(raw) {
+export function cleanPostUrl(raw) {
   try {
     const url = new URL(String(raw || ''));
     url.search = '';
     url.hash = '';
+    // Canonical host: share links use threads.com / threads.net, which
+    // redirect to www.threads.com — a hop where a manually-set Cookie
+    // header can be dropped. Go straight to the canonical host.
+    const host = url.hostname.toLowerCase();
+    if (host === 'threads.com' || host.endsWith('.threads.net') || host === 'threads.net') {
+      url.hostname = 'www.threads.com';
+    } else if (host === 'instagram.com') {
+      url.hostname = 'www.instagram.com';
+    }
     return url.toString();
   } catch {
     return String(raw || '');
@@ -2084,6 +2257,116 @@ async function claimPairCode(request, env) {
   return json({ token: String(env.API_TOKEN), backendUrl: new URL(request.url).origin });
 }
 
+
+/* ---------- session diagnostics (auth, booleans/status only) ---------- */
+
+export function diagnoseHtml(html, url = '') {
+  const text = String(html || '');
+  const meta = extractMetadataFromHtml(text, url);
+  const media = extractMediaFromHtml(text);
+  return {
+    length: text.length,
+    loginWall: isLoginWallHtml(text),
+    loggedInMarkers: hasLoggedInMarkers(text),
+    hasDsUserId: /ds_user_id/.test(text),
+    hasIsLoggedIn: /"is_logged_in"\s*:\s*true/.test(text),
+    hasUsernameField: /"username"\s*:/.test(text),
+    hasOgTitle: Boolean(metaContent(text, ['og:title'])),
+    hasOgDescription: Boolean(metaContent(text, ['og:description'])),
+    hasOgImage: Boolean(metaContent(text, ['og:image'])),
+    hasCaptionMarker: /caption/.test(text),
+    hasPlaintextMarker: /"plaintext"\s*:/.test(text) || /\\"plaintext\\"\s*:/.test(text),
+    hasSensitiveMarker:
+      /sensitive|敏感內容|受眾|age.?restrict|年齡限制/i.test(text),
+    hasCheckpointMarker: /checkpoint|challenge_required|two_factor/i.test(text),
+    parsedCaptionLength: meta.caption ? meta.caption.length : 0,
+    parsedAuthor: meta.author || '',
+    mediaCount: media.length,
+    hasPreviewImage: media.some((m) => m.type === 'image')
+  };
+}
+
+async function diagnoseFetch(target, fetchImpl, headers, timeoutMs) {
+  try {
+    const { response, chain, finalUrl } = await fetchFollowingRedirects(
+      target,
+      fetchImpl,
+      headers,
+      timeoutMs
+    );
+    const html = await response.text();
+    let finalPath = '';
+    try {
+      const parsed = new URL(finalUrl);
+      finalPath = parsed.hostname + parsed.pathname;
+    } catch {
+      /* ignore */
+    }
+    const setCookie = response.headers.get('set-cookie') || '';
+    return {
+      httpStatus: response.status,
+      redirectChain: chain,
+      finalUrl: finalPath,
+      setCookieNames: setCookie
+        ? [...setCookie.matchAll(/(?:^|,\s*)([A-Za-z0-9_]+)=/g)].map(
+            (m) => m[1]
+          )
+        : [],
+      ...diagnoseHtml(html, target)
+    };
+  } catch (err) {
+    return {
+      httpStatus: 0,
+      error: 'fetch failed (timeout or network)',
+      redirectChain: [],
+      finalUrl: '',
+      length: 0
+    };
+  }
+}
+
+/*
+ * GET /session/check[?url=<post url>] — verify the configured session
+ * cookie actually logs the backend in. Reports only status/booleans/
+ * lengths; never the cookie value or page HTML.
+ */
+async function sessionCheck(request, env, fetchImpl) {
+  const cookie = normalizeSessionCookie(env.META_SESSION_COOKIE);
+  const info = sessionCookieInfo(env.META_SESSION_COOKIE);
+  const requested = new URL(request.url).searchParams.get('url') || '';
+  let target = 'https://www.threads.com/';
+  if (requested) {
+    if (!isAllowedPostUrl(requested)) {
+      return json(
+        { error: 'url 只接受 IG/Threads 貼文連結' },
+        400
+      );
+    }
+    target = cleanPostUrl(requested);
+  }
+  const result = { cookie: info, target, session: null, anonymous: null };
+  if (cookie) {
+    result.session = await diagnoseFetch(
+      target,
+      fetchImpl,
+      sessionHeaders(target, cookie),
+      15000
+    );
+  }
+  result.anonymous = await diagnoseFetch(
+    target,
+    fetchImpl,
+    {
+      'User-Agent': BROWSER_UA,
+      Accept:
+        'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8'
+    },
+    15000
+  );
+  return json(result);
+}
+
 export async function handleRequest(request, env, fetchImpl = fetch, ctx = null) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, '') || '/';
@@ -2125,6 +2408,9 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
     );
   }
 
+  if (path === '/session/check' && request.method === 'GET') {
+    return sessionCheck(request, env, fetchImpl);
+  }
   if (path === '/pair/create' && request.method === 'POST') {
     return createPairCode(env);
   }
