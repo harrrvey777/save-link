@@ -1,0 +1,18 @@
+# Dependencies / tooling
+node_modules/
+.wrangler/
+.dev.vars
+.dev.vars.*
+
+# Local backend config (contains your own database_id; the example file is committed instead)
+worker/wrangler.toml
+
+# Personal data must never be committed
+*.backup.json
+saved-post-vault-backup-*.json
+saved-post-vault-*.csv
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.log
