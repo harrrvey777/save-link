@@ -839,16 +839,18 @@ export function extractEmbedMetadata(html, url = '') {
   return { title, summary, author, caption, previewUrl };
 }
 
-async function fetchEmbedFallback(url, fetchImpl, timeoutMs = 10000) {
+async function fetchEmbedFallback(url, fetchImpl, timeoutMs = 10000, sessionCookie = '') {
   const embedUrl = embedUrlForPost(url);
   if (!embedUrl) return null;
   try {
+    const headers = {
+      'User-Agent': BROWSER_UA,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8'
+    };
+    if (sessionCookie) headers.Cookie = sessionCookie;
     const response = await fetchImpl(embedUrl, {
-      headers: {
-        'User-Agent': BROWSER_UA,
-        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8'
-      },
+      headers,
       redirect: 'follow',
       signal: AbortSignal.timeout(timeoutMs)
     });
@@ -863,24 +865,97 @@ async function fetchEmbedFallback(url, fetchImpl, timeoutMs = 10000) {
 }
 
 /*
- * Fetch a post's text/media: main page first, embed page as fallback
- * when the caption or preview image is missing. Returns merged
- * { ok, media, meta, loginWall, error } and never throws.
+ * Optional logged-in fallback: when anonymous fetching gets only a shell
+ * page (audience-restricted posts), retry the main page once with the
+ * owner's alt-account session cookie from the META_SESSION_COOKIE Worker
+ * secret. The cookie value is only ever sent to the platform as a Cookie
+ * header — never returned, logged, or included in error messages.
  */
-export async function fetchPostContent(url, fetchImpl, timeoutMs = 15000) {
+const SESSION_EXPIRED_ERROR =
+  '登入 session 可能已過期或被平台限制，貼文文字暫時抓不到；' +
+  '請更新後端 META_SESSION_COOKIE secret，或上傳截圖補齊';
+
+function isLoginWallHtml(html) {
+  return /accounts\/login|Log in to Instagram|登入.*Threads/i.test(
+    String(html || '')
+  );
+}
+
+async function fetchWithSession(url, fetchImpl, timeoutMs, sessionCookie) {
+  let response;
+  try {
+    response = await fetchImpl(cleanPostUrl(url), {
+      headers: {
+        'User-Agent': BROWSER_UA,
+        Accept:
+          'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8',
+        Cookie: sessionCookie
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  } catch {
+    return { media: [], meta: null, sessionError: SESSION_EXPIRED_ERROR };
+  }
+  if (!response.ok) {
+    // 401/403/429 (or anything else): do not retry — the session is likely
+    // expired or the account is being rate-limited/restricted.
+    return { media: [], meta: null, sessionError: SESSION_EXPIRED_ERROR };
+  }
+  const html = await response.text();
+  const media = extractMediaFromHtml(html);
+  const meta = extractMetadataFromHtml(html, url);
+  if (meta.caption || media.length) {
+    return { media, meta, sessionError: '' };
+  }
+  if (isLoginWallHtml(html)) {
+    return { media: [], meta, sessionError: SESSION_EXPIRED_ERROR };
+  }
+  // Main page still empty: one embed attempt with the session, then stop.
+  const embed = await fetchEmbedFallback(url, fetchImpl, 10000, sessionCookie);
+  if (embed && (embed.caption || embed.previewUrl)) {
+    return {
+      media: embed.previewUrl
+        ? [{ url: embed.previewUrl, type: 'image' }]
+        : [],
+      meta: {
+        title: embed.title || meta.title,
+        summary: embed.summary || meta.summary,
+        author: embed.author || meta.author,
+        caption: embed.caption || ''
+      },
+      sessionError: ''
+    };
+  }
+  return { media: [], meta, sessionError: '' };
+}
+
+/*
+ * Fetch a post's text/media: anonymous main page first, anonymous embed
+ * fallback when caption/preview is missing, and — only when both came up
+ * empty and a session cookie is configured — one logged-in retry.
+ * Returns merged { ok, media, meta, loginWall, error, sessionError }
+ * and never throws.
+ */
+export async function fetchPostContent(
+  url,
+  fetchImpl,
+  timeoutMs = 15000,
+  sessionCookie = ''
+) {
   const emptyMeta = { title: '', summary: '', author: '', caption: '' };
   const fetched = await fetchPostHtml(url, fetchImpl, timeoutMs);
   let media = [];
   let meta = { ...emptyMeta };
   let loginWall = false;
   let error = '';
+  let sessionError = '';
   if (fetched.ok) {
     media = extractMediaFromHtml(fetched.html);
     meta = extractMetadataFromHtml(fetched.html, url);
     loginWall =
-      /accounts\/login|Log in to Instagram|登入.*Threads/i.test(fetched.html) &&
-      media.length === 0 &&
-      !meta.caption;
+      isLoginWallHtml(fetched.html) && media.length === 0 && !meta.caption;
   } else {
     error = fetched.error;
   }
@@ -901,12 +976,34 @@ export async function fetchPostContent(url, fetchImpl, timeoutMs = 15000) {
     }
   }
 
+  const cookie = String(sessionCookie || '').trim();
+  if (cookie && !meta.caption && media.length === 0 && !rateLimited) {
+    const session = await fetchWithSession(url, fetchImpl, timeoutMs, cookie);
+    if (session.meta) {
+      if (!meta.caption && session.meta.caption)
+        meta.caption = session.meta.caption;
+      if (!meta.title && session.meta.title) meta.title = session.meta.title;
+      if (!meta.summary && session.meta.summary)
+        meta.summary = session.meta.summary;
+      if (!meta.author && session.meta.author)
+        meta.author = session.meta.author;
+    }
+    if (session.media.length) media = session.media;
+    if (meta.caption || media.length) {
+      loginWall = false;
+      error = '';
+    } else if (session.sessionError) {
+      sessionError = session.sessionError;
+    }
+  }
+
   return {
     ok: fetched.ok || Boolean(meta.caption || media.length),
     media,
     meta,
     loginWall,
-    error
+    error,
+    sessionError
   };
 }
 
@@ -1241,13 +1338,21 @@ export async function enrichAndAnalyzeItem(env, id, fetchImpl = fetch, options =
   let media = [];
   let meta = { title: '', summary: '', author: '', caption: '' };
   if (isAllowedPostUrl(item.url)) {
-    const content = await fetchPostContent(item.url, fetchImpl, 15000);
+    const content = await fetchPostContent(
+      item.url,
+      fetchImpl,
+      15000,
+      env.META_SESSION_COOKIE || ''
+    );
     media = content.media;
     meta = content.meta;
-    if (content.loginWall && !meta.caption && media.length === 0) {
-      fetchError = '平台要求登入或受眾限制，後端抓不到內容；可上傳截圖或影片分析';
-    } else if (meta.caption || media.length) {
+    if (meta.caption || media.length) {
       fetchStatus = 'done';
+    } else if (content.sessionError) {
+      fetchStatus = content.ok ? 'partial' : 'failed';
+      fetchError = content.sessionError;
+    } else if (content.loginWall) {
+      fetchError = '平台要求登入或受眾限制，後端抓不到內容；可上傳截圖或影片分析';
     } else if (content.ok) {
       fetchStatus = 'partial';
       fetchError = '只抓到作者等基本資訊，貼文文字暫時抓不到；可重新分析或上傳截圖補齊';
@@ -1987,7 +2092,15 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
   if (path === '/health' && request.method === 'GET') {
-    return json({ ok: true, service: 'saved-post-vault', version: 2, ai: Boolean(env.AI) });
+    return json({
+      ok: true,
+      service: 'saved-post-vault',
+      version: 2,
+      ai: Boolean(env.AI),
+      sessionConfigured: Boolean(
+        String(env.META_SESSION_COOKIE || '').trim()
+      )
+    });
   }
   if (!env.DB) {
     return json(
