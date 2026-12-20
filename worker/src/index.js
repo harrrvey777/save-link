@@ -15,6 +15,9 @@
  *                           200 { item, created: false, duplicate: true }
  *   PUT    /items/:id    -> update fields           (auth)
  *   DELETE /items/:id    -> delete                  (auth)
+ *   POST   /items/batch-delete -> batch delete       (auth)
+ *   GET/POST /categories -> custom categories        (auth)
+ *   DELETE /categories/:name -> delete custom category (auth)
  *   POST   /media/resolve -> extract image/video URLs + 主旨 metadata
  *                           (title/summary/author) from public IG/Threads
  *                           post pages (auth, max 50 URLs)
@@ -61,7 +64,8 @@ const NEW_COLUMNS = {
   fetch_status: "TEXT NOT NULL DEFAULT 'pending'",
   analysis_status: "TEXT NOT NULL DEFAULT 'pending'",
   media_type: "TEXT NOT NULL DEFAULT ''",
-  fetch_error: "TEXT NOT NULL DEFAULT ''"
+  fetch_error: "TEXT NOT NULL DEFAULT ''",
+  media_urls: "TEXT NOT NULL DEFAULT '[]'"
 };
 const schemaReadyByEnv = new WeakMap();
 export function ensureSchema(env) {
@@ -92,6 +96,12 @@ export function ensureSchema(env) {
           expires_at TEXT NOT NULL,
           attempts INTEGER NOT NULL DEFAULT 0,
           used_at TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL
+        )`
+      ).run();
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS custom_categories (
+          name TEXT PRIMARY KEY,
           created_at TEXT NOT NULL
         )`
       ).run();
@@ -289,6 +299,32 @@ function parseJsonArray(value) {
   }
 }
 
+export function normalizeMediaUrls(input) {
+  let values = input;
+  if (typeof values === 'string') {
+    try { values = JSON.parse(values || '[]'); } catch { values = []; }
+  }
+  if (!Array.isArray(values)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const entry of values) {
+    const rawUrl = typeof entry === 'string' ? entry : entry && entry.url;
+    const url = String(rawUrl || '').trim();
+    if (!/^https:\/\//i.test(url) && !/^data:image\/(jpeg|png|webp);base64,/i.test(url)) continue;
+    let key = url;
+    try {
+      const parsed = new URL(url);
+      key = parsed.hostname + parsed.pathname;
+    } catch { /* data URL */ }
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const type = entry && entry.type === 'video' ? 'video' : 'image';
+    out.push({ url: url.slice(0, 4000), type });
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
 function rowToItem(row) {
   const tags = parseJsonArray(row.tags);
   return {
@@ -310,6 +346,7 @@ function rowToItem(row) {
     lastReviewedAt: row.last_reviewed_at || '',
     source: row.source || '',
     previewUrl: row.preview_url || '',
+    mediaUrls: normalizeMediaUrls(row.media_urls),
     aiSummary: row.ai_summary || '',
     keyPoints: parseJsonArray(row.key_points),
     transcript: row.transcript || '',
@@ -1572,6 +1609,9 @@ export async function enrichAndAnalyzeItem(env, id, fetchImpl = fetch, options =
     title: item.title || meta.title || (analysis && analysis.title) || '',
     notes: item.notes || meta.summary || '',
     preview_url: preview,
+    media_urls: JSON.stringify(
+      media.length ? normalizeMediaUrls(media) : item.mediaUrls || []
+    ),
     caption,
     transcript,
     media_type: mediaType,
@@ -1644,6 +1684,7 @@ async function resolveOneMedia(rawUrl, fetchImpl) {
     media,
     ...meta,
     previewUrl: (media.find((m) => m.type === 'image') || {}).url || '',
+    mediaUrls: normalizeMediaUrls(media),
     mediaType: media.some((m) => m.type === 'video') ? 'video' : 'image',
     error: ''
   };
@@ -1700,6 +1741,7 @@ function validPreviewUrl(value) {
 function providedAiFields(body) {
   return {
     previewUrl: validPreviewUrl(body.previewUrl),
+    mediaUrls: normalizeMediaUrls(body.mediaUrls),
     aiSummary: String(body.aiSummary || body.description || '').slice(0, 4000),
     keyPoints: parseJsonArray(body.keyPoints).slice(0, 8),
     transcript: String(body.transcript || '').slice(0, 30000),
@@ -1749,6 +1791,8 @@ async function createItem(request, env, fetchImpl = fetch, ctx = null) {
       columns.collection = body.collection;
     if (!existingItem.previewUrl && provided.previewUrl)
       columns.preview_url = provided.previewUrl;
+    if (!(existingItem.mediaUrls || []).length && provided.mediaUrls.length)
+      columns.media_urls = JSON.stringify(provided.mediaUrls);
     if (!existingItem.aiSummary && provided.aiSummary)
       columns.ai_summary = provided.aiSummary;
     if (!existingItem.keyPoints.length && provided.keyPoints.length)
@@ -1816,8 +1860,8 @@ async function createItem(request, env, fetchImpl = fetch, ctx = null) {
          tags, collection, status, priority, review_date, source,
          created_at, updated_at, last_reviewed_at,
          preview_url, ai_summary, key_points, transcript, caption,
-         fetch_status, analysis_status, media_type, fetch_error)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         fetch_status, analysis_status, media_type, fetch_error, media_urls)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       item.id,
@@ -1846,7 +1890,8 @@ async function createItem(request, env, fetchImpl = fetch, ctx = null) {
       item.fetchStatus,
       item.analysisStatus,
       item.mediaType,
-      item.fetchError
+      item.fetchError,
+      JSON.stringify(item.mediaUrls || [])
     )
     .run();
 
@@ -1872,6 +1917,7 @@ const UPDATABLE = {
   lastReviewedAt: ['last_reviewed_at', (v) => String(v ?? '')],
   source: ['source', (v) => String(v ?? '')],
   previewUrl: ['preview_url', (v) => validPreviewUrl(v)],
+  mediaUrls: ['media_urls', (v) => JSON.stringify(normalizeMediaUrls(v))],
   aiSummary: ['ai_summary', (v) => String(v ?? '').slice(0, 4000)],
   keyPoints: ['key_points', (v) => JSON.stringify(parseJsonArray(v).slice(0, 8))],
   transcript: ['transcript', (v) => String(v ?? '').slice(0, 30000)],
@@ -1960,6 +2006,92 @@ async function deleteItem(env, id) {
 }
 
 
+async function batchDeleteItems(request, env) {
+  let body;
+  try { body = await request.json(); } catch {
+    return json({ error: '要求內容必須是 JSON' }, 400);
+  }
+  const ids = Array.isArray(body && body.ids)
+    ? [...new Set(body.ids.map((id) => String(id || '')).filter(Boolean))]
+    : [];
+  if (!ids.length) return json({ error: '請提供要刪除的 ids 陣列' }, 400);
+  if (ids.length > 200) return json({ error: '一次最多刪除 200 篇' }, 400);
+  const deleted = [];
+  const missing = [];
+  for (const id of ids) {
+    const existing = await env.DB.prepare('SELECT id FROM items WHERE id = ?')
+      .bind(id).first();
+    if (!existing) { missing.push(id); continue; }
+    await env.DB.prepare('DELETE FROM items WHERE id = ?').bind(id).run();
+    deleted.push(id);
+  }
+  return json({ deleted: deleted.length, deletedIds: deleted, missing });
+}
+
+/* ---------- custom categories (fixed five live in CATEGORIES) ---------- */
+
+export function normalizeCategoryName(raw) {
+  return String(raw || '').trim().replace(/\s+/g, ' ').slice(0, 20);
+}
+
+async function listCustomCategories(env) {
+  const { results } = await env.DB.prepare(
+    'SELECT name FROM custom_categories ORDER BY created_at ASC, name ASC'
+  ).all();
+  return (results || []).map((row) => row.name).filter(Boolean);
+}
+
+async function getCategories(env) {
+  return json({ categories: await listCustomCategories(env) });
+}
+
+async function createCategory(request, env) {
+  let body;
+  try { body = await request.json(); } catch {
+    return json({ error: '要求內容必須是 JSON' }, 400);
+  }
+  const name = normalizeCategoryName(body && body.name);
+  if (!name) return json({ error: '請輸入類別名稱' }, 400);
+  if (CATEGORIES.includes(name) || name === '未分類' || name === '全部') {
+    return json({ error: '這個類別已經存在' }, 409);
+  }
+  const existing = await listCustomCategories(env);
+  if (!existing.includes(name)) {
+    await env.DB.prepare(
+      'INSERT OR IGNORE INTO custom_categories (name, created_at) VALUES (?, ?)'
+    ).bind(name, new Date().toISOString()).run();
+  }
+  return json(
+    { category: name, categories: await listCustomCategories(env) },
+    existing.includes(name) ? 200 : 201
+  );
+}
+
+async function deleteCategory(env, rawName) {
+  const name = normalizeCategoryName(rawName);
+  if (!name || CATEGORIES.includes(name)) {
+    return json({ error: '固定類別不能刪除' }, 400);
+  }
+  const { results } = await env.DB.prepare(
+    'SELECT id FROM items WHERE collection = ?'
+  ).bind(name).all();
+  const affected = results || [];
+  for (const row of affected) {
+    await env.DB.prepare(
+      "UPDATE items SET collection = '', updated_at = ? WHERE id = ?"
+    ).bind(new Date().toISOString(), row.id).run();
+  }
+  await env.DB.prepare('DELETE FROM custom_categories WHERE name = ?')
+    .bind(name).run();
+  return json({
+    deleted: true,
+    category: name,
+    uncategorized: affected.length,
+    categories: await listCustomCategories(env)
+  });
+}
+
+
 /* ---------- upload fallback + reanalyze ---------- */
 
 async function analyzeUploadedFile(env, item, file, posterUrl) {
@@ -1980,7 +2112,10 @@ async function analyzeUploadedFile(env, item, file, posterUrl) {
     }
     columns.media_type = 'image';
     const dataUrl = `data:${type};base64,${bytesToBase64(bytes)}`;
-    if (dataUrl.length <= MAX_PREVIEW_DATA_URL) columns.preview_url = dataUrl;
+    if (dataUrl.length <= MAX_PREVIEW_DATA_URL) {
+      columns.preview_url = dataUrl;
+      columns.media_urls = JSON.stringify([{ url: dataUrl, type: 'image' }]);
+    }
     if (!env.AI) {
       columns.analysis_status = 'failed';
       columns.fetch_error = '後端尚未啟用 Workers AI，截圖已保存但無法分析文字';
@@ -2136,8 +2271,8 @@ async function uploadNewItem(request, env, fetchImpl, ctx) {
          tags, collection, status, priority, review_date, source,
          created_at, updated_at, last_reviewed_at,
          preview_url, ai_summary, key_points, transcript, caption,
-         fetch_status, analysis_status, media_type, fetch_error)
-       VALUES (?, ?, ?, 'other', '', '上傳', '', ?, '', '[]', ?, '待看', '中', '', 'upload', ?, ?, '', '', '', '[]', '', '', 'uploaded', 'pending', '', '')`
+         fetch_status, analysis_status, media_type, fetch_error, media_urls)
+       VALUES (?, ?, ?, 'other', '', '上傳', '', ?, '', '[]', ?, '待看', '中', '', 'upload', ?, ?, '', '', '', '[]', '', '', 'uploaded', 'pending', '', '', '[]')`
     )
       .bind(
         id,
@@ -2423,6 +2558,19 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
   if (path === '/upload' && request.method === 'POST')
     return uploadNewItem(request, env, fetchImpl, ctx);
 
+  if (path === '/items/batch-delete' && request.method === 'POST') {
+    return batchDeleteItems(request, env);
+  }
+  if (path === '/categories' && request.method === 'GET') {
+    return getCategories(env);
+  }
+  if (path === '/categories' && request.method === 'POST') {
+    return createCategory(request, env);
+  }
+  const categoryMatch = path.match(/^\/categories\/(.+)$/);
+  if (categoryMatch && request.method === 'DELETE') {
+    return deleteCategory(env, decodeURIComponent(categoryMatch[1]));
+  }
   const actionMatch = path.match(/^\/items\/(.+)\/(reanalyze|upload)$/);
   if (actionMatch && request.method === 'POST') {
     const id = decodeURIComponent(actionMatch[1]);
