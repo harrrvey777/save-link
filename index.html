@@ -307,6 +307,28 @@
           <summary><span id="syncTitle">跨裝置同步（選用）</span></summary>
           <div class="more-body">
             <p class="hint">
+              <strong>用配對碼連接（最簡單）：</strong>向 Muse 取得一次性配對碼，
+              貼到下面按「用配對碼連接」，就會自動填好後端網址與 Token，
+              不用自己保管密鑰。配對碼 30 分鐘內有效、只能用一次。
+            </p>
+            <div class="field-grid">
+              <label class="field">
+                <span>一次性配對碼</span>
+                <input
+                  id="pairCode"
+                  type="text"
+                  placeholder="例如 AB3K9XYZQ2"
+                  autocomplete="one-time-code"
+                  autocapitalize="characters"
+                />
+              </label>
+            </div>
+            <div class="action-row">
+              <button id="pairBtn" class="btn btn-primary" type="button">
+                用配對碼連接
+              </button>
+            </div>
+            <p class="hint">
               不設定也能完整使用。設定你自己部署的 Cloudflare Worker
               後端後，可把收藏同步到其他裝置，iPhone
               捷徑也能在背景直接存入，存入時會自動補上貼文主旨；收藏庫的「補齊主旨」可幫舊收藏補標題。部署步驟見
@@ -318,7 +340,8 @@
                 <input
                   id="apiEndpoint"
                   type="url"
-                  placeholder="https://saved-post-vault.你的帳號.workers.dev"
+                  placeholder="https://saved-post-vault.harrrvey777.workers.dev"
+                  value="https://saved-post-vault.harrrvey777.workers.dev"
                   autocomplete="off"
                 />
               </label>
@@ -332,6 +355,18 @@
                 />
               </label>
             </div>
+            <div class="action-row">
+              <button id="toggleTokenBtn" class="btn btn-ghost" type="button">
+                顯示 Token
+              </button>
+              <button id="copyTokenBtn" class="btn btn-ghost" type="button">
+                複製 Token
+              </button>
+            </div>
+            <p class="hint">
+              配對成功後，可用「顯示／複製 Token」把 Token 貼到 iPhone
+              捷徑的 Authorization 標頭（Bearer 後面），重建分享收藏捷徑。
+            </p>
             <div class="action-row">
               <button id="saveBackendBtn" class="btn btn-primary" type="button">
                 儲存設定

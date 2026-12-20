@@ -10,6 +10,7 @@
   var STORAGE_KEY = 'saved-post-vault:v1';
   var THEME_KEY = 'saved-post-vault:theme';
   var BACKEND_KEY = 'saved-post-vault:backend';
+  var DEFAULT_BACKEND = 'https://saved-post-vault.harrrvey777.workers.dev';
 
   var state = {
     items: loadItems(),
@@ -1463,14 +1464,14 @@
   function loadBackendSettings() {
     try {
       var raw = localStorage.getItem(BACKEND_KEY);
-      if (!raw) return { endpoint: '', token: '' };
+      if (!raw) return { endpoint: DEFAULT_BACKEND, token: '' };
       var parsed = JSON.parse(raw);
       return {
         endpoint: Core.normalizeApiEndpoint(parsed.endpoint || ''),
         token: String(parsed.token || '')
       };
     } catch (e) {
-      return { endpoint: '', token: '' };
+      return { endpoint: DEFAULT_BACKEND, token: '' };
     }
   }
 
@@ -1622,7 +1623,7 @@
 
     $('clearBackendBtn').addEventListener('click', function () {
       localStorage.removeItem(BACKEND_KEY);
-      $('apiEndpoint').value = '';
+      $('apiEndpoint').value = DEFAULT_BACKEND;
       $('apiToken').value = '';
       setFeedback(
         'syncFeedback',
@@ -1688,6 +1689,100 @@
         .catch(function (err) {
           setFeedback('syncFeedback', '拉取失敗：' + err.message, true);
         });
+    });
+
+
+    $('pairBtn').addEventListener('click', function () {
+      var code = Core.normalizePairCode($('pairCode').value);
+      if (!code) {
+        setFeedback('syncFeedback', '請先輸入配對碼。', true);
+        return;
+      }
+      var endpoint =
+        Core.normalizeApiEndpoint($('apiEndpoint').value) || DEFAULT_BACKEND;
+      setFeedback('syncFeedback', '配對中…', false);
+      fetch(endpoint + '/pair/claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: code })
+      })
+        .then(function (response) {
+          return response
+            .json()
+            .catch(function () {
+              return {};
+            })
+            .then(function (data) {
+              if (!response.ok || !data.token) {
+                throw new Error(
+                  (data && data.error) || '配對失敗，請確認配對碼後再試'
+                );
+              }
+              return data;
+            });
+        })
+        .then(function (data) {
+          var next = {
+            endpoint: Core.normalizeApiEndpoint(data.backendUrl || endpoint),
+            token: data.token
+          };
+          localStorage.setItem(BACKEND_KEY, JSON.stringify(next));
+          $('apiEndpoint').value = next.endpoint;
+          $('apiToken').value = next.token;
+          $('pairCode').value = '';
+          setFeedback(
+            'syncFeedback',
+            '連接成功，正在拉取收藏…',
+            false
+          );
+          return pullFromBackend(next).then(function (merged) {
+            setFeedback(
+              'syncFeedback',
+              '連接成功，拉取合併完成：新增 ' +
+                merged.added +
+                ' 篇、更新 ' +
+                merged.updated +
+                ' 篇。Token 已存好，可用「複製 Token」重建捷徑。',
+              false
+            );
+          });
+        })
+        .catch(function (err) {
+          setFeedback('syncFeedback', '配對失敗：' + err.message, true);
+        });
+    });
+
+    $('toggleTokenBtn').addEventListener('click', function () {
+      var input = $('apiToken');
+      var showing = input.type === 'text';
+      input.type = showing ? 'password' : 'text';
+      $('toggleTokenBtn').textContent = showing ? '顯示 Token' : '隱藏 Token';
+    });
+
+    $('copyTokenBtn').addEventListener('click', function () {
+      var value = $('apiToken').value.trim();
+      if (!value) {
+        setFeedback('syncFeedback', '目前沒有 Token，請先用配對碼連接。', true);
+        return;
+      }
+      function done() {
+        setFeedback(
+          'syncFeedback',
+          'Token 已複製，可貼到捷徑的 Authorization 標頭（Bearer 後面）。',
+          false
+        );
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(value).then(done, function () {
+          $('apiToken').type = 'text';
+          $('apiToken').select();
+          setFeedback('syncFeedback', '請長按 Token 欄位手動複製。', true);
+        });
+      } else {
+        $('apiToken').type = 'text';
+        $('apiToken').select();
+        setFeedback('syncFeedback', '請長按 Token 欄位手動複製。', true);
+      }
     });
 
     // Auto-sync on load when a backend is configured (primary setup).
