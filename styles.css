@@ -1093,3 +1093,35 @@ dialog h3 {
   cursor: pointer; -webkit-tap-highlight-color: transparent;
 }
 .action-sheet-btn.danger { color: var(--danger); font-weight: 650; }
+
+/* ---------- long-press feel (iOS) + detail top actions ---------- */
+.item-card, .card-main, .category-filter-chip {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.card-main { touch-action: manipulation; }
+.item-card img, .card-thumb {
+  -webkit-user-drag: none;
+  -webkit-touch-callout: none;
+}
+.item-card {
+  transition: transform 0.16s ease, box-shadow 0.16s ease;
+}
+.item-card.pressing {
+  transform: scale(0.965);
+  box-shadow: 0 2px 6px rgba(32, 28, 22, 0.12), 0 14px 34px rgba(32, 28, 22, 0.14);
+}
+.category-filter-chip.pressing { transform: scale(0.94); }
+.category-filter-chip { transition: transform 0.16s ease; }
+/* Check circle: hidden normally, pops in while pressing / selecting. */
+.item-card .select-check {
+  opacity: 0; transform: scale(0.6);
+  transition: opacity 0.16s ease, transform 0.16s ease;
+}
+.item-card.pressing .select-check,
+.item-card.selectable .select-check {
+  opacity: 1; transform: scale(1);
+}
+.detail-top-actions { margin-top: 0.7rem; }
+.detail-top-actions .btn { min-height: 42px; }

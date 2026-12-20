@@ -291,7 +291,14 @@
   }
 
 
-  /* Long-press helper (touch + mouse), ~500ms, cancels on move/scroll. */
+  /*
+   * Long-press helper (touch + mouse), ~400ms. Pressing shows immediate
+   * visual feedback (.pressing); small finger drift (<14px) does not
+   * cancel, scrolling does. iOS callout/selection are suppressed in CSS
+   * and via contextmenu prevention here.
+   */
+  var LONG_PRESS_MS = 400;
+  var LONG_PRESS_MOVE_PX = 14;
   function attachLongPress(el, handler) {
     var timer = null;
     var startX = 0;
@@ -299,20 +306,28 @@
     function clear() {
       if (timer) clearTimeout(timer);
       timer = null;
+      el.classList.remove('pressing');
+      window.removeEventListener('scroll', clear, true);
     }
     el.addEventListener('pointerdown', function (event) {
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
       startX = event.clientX;
       startY = event.clientY;
       clear();
+      el.classList.add('pressing');
+      window.addEventListener('scroll', clear, true);
       timer = setTimeout(function () {
         timer = null;
+        el.classList.remove('pressing');
+        window.removeEventListener('scroll', clear, true);
+        if (navigator.vibrate) navigator.vibrate(10);
         handler(event);
-      }, 500);
+      }, LONG_PRESS_MS);
     });
     el.addEventListener('pointermove', function (event) {
       if (
-        Math.abs(event.clientX - startX) > 10 ||
-        Math.abs(event.clientY - startY) > 10
+        Math.hypot(event.clientX - startX, event.clientY - startY) >
+        LONG_PRESS_MOVE_PX
       ) clear();
     });
     ['pointerup', 'pointercancel', 'pointerleave'].forEach(function (name) {
@@ -437,7 +452,10 @@
   function fetchStatusLabel(item) {
     var label = Core.fetchStatusBadge(item);
     if (!label) return '';
-    var warn = item.fetchStatus === 'failed' ? ' badge-warn' : '';
+    var warn =
+      item.fetchStatus === 'failed' || Core.isStaleEnrich(item)
+        ? ' badge-warn'
+        : '';
     return '<span class="badge' + warn + '">' + escapeHtml(label) + '</span>';
   }
 
@@ -496,10 +514,8 @@
       (state.selectMode ? ' selectable' : '') +
       (selected ? ' selected' : '') +
       '" data-card-id="' + escapeHtml(item.id) + '">' +
-      (state.selectMode
-        ? '<span class="select-check" aria-hidden="true">' +
-          (selected ? '✓' : '') + '</span>'
-        : '') +
+      '<span class="select-check" aria-hidden="true">' +
+      (selected ? '✓' : '') + '</span>' +
       '<button type="button" class="card-main" data-action="detail" data-id="' +
       escapeHtml(item.id) +
       '" aria-label="查看詳情：' +
@@ -1068,6 +1084,13 @@
       (item.author
         ? '<p class="item-author">@' + escapeHtml(item.author) + '</p>'
         : '') +
+      '<div class="detail-actions detail-top-actions">' +
+      '<a class="btn btn-primary btn-small" href="' + escapeHtml(item.url) +
+      '" target="_blank" rel="noopener noreferrer">開啟原貼文 ↗</a>' +
+      (Core.isStaleEnrich(item)
+        ? '<button type="button" class="btn btn-ghost btn-small" data-detail-action="reanalyze">分析逾時，重新分析</button>'
+        : '') +
+      '</div>' +
       (captionText
         ? '<section class="detail-section"><h4>貼文文字</h4>' +
           '<p class="caption-text">' + escapeHtml(captionExcerpt) + '</p>' +
@@ -1123,8 +1146,6 @@
       '</form>' +
       '<details class="disclosure detail-more"><summary>更多操作</summary>' +
       '<div class="detail-actions">' +
-      '<a class="btn btn-primary btn-small" href="' + escapeHtml(item.url) +
-      '" target="_blank" rel="noopener noreferrer">開啟原貼文</a>' +
       '<button type="button" class="btn btn-ghost btn-small" data-detail-action="reanalyze">重新分析</button>' +
       '<label class="btn btn-ghost btn-small file-btn">上傳截圖／影片' +
       '<input type="file" accept="image/*,video/*,audio/*" hidden data-detail-upload /></label>' +
@@ -1170,11 +1191,22 @@
   function pushItemUpdate(item) {
     var settings = loadBackendSettings();
     if (!backendConfigured(settings) || item.isDemo) return Promise.resolve();
+    var payload = {
+      title: item.title,
+      notes: item.notes,
+      tags: item.tags,
+      collection: item.collection,
+      status: item.status,
+      priority: item.priority,
+      reviewDate: item.reviewDate,
+      author: item.author,
+      url: item.url
+    };
     return apiRequest(
       settings,
       'PUT',
       '/items/' + encodeURIComponent(item.id),
-      item
+      payload
     ).catch(function () {
       return apiRequest(settings, 'POST', '/items', item);
     });
@@ -2416,31 +2448,47 @@
       state.activeCategory = $('filterCollection').value;
     });
     $('itemList').addEventListener('click', handleCardAction);
-    // Long-press a card -> action sheet (delete / multi-select).
+    // Long-press a card -> action sheet (open original / delete / select).
     (function () {
       var timer = null;
       var startX = 0;
       var startY = 0;
+      var pressCard = null;
       var list = $('itemList');
+      function clearPress() {
+        clearTimeout(timer);
+        timer = null;
+        if (pressCard) pressCard.classList.remove('pressing');
+        pressCard = null;
+        window.removeEventListener('scroll', clearPress, true);
+      }
       list.addEventListener('pointerdown', function (event) {
         var card = event.target.closest('[data-card-id]');
         if (!card || state.selectMode) return;
+        if (event.pointerType === 'mouse' && event.button !== 0) return;
         startX = event.clientX;
         startY = event.clientY;
-        clearTimeout(timer);
+        clearPress();
+        pressCard = card;
+        card.classList.add('pressing');
+        window.addEventListener('scroll', clearPress, true);
         timer = setTimeout(function () {
-          suppressCardClickUntil = Date.now() + 600;
-          openActionSheet(card.getAttribute('data-card-id'));
-        }, 500);
+          var id = card.getAttribute('data-card-id');
+          clearPress();
+          suppressCardClickUntil = Date.now() + 800;
+          if (navigator.vibrate) navigator.vibrate(10);
+          openActionSheet(id);
+        }, LONG_PRESS_MS);
       });
       list.addEventListener('pointermove', function (event) {
         if (
-          Math.abs(event.clientX - startX) > 10 ||
-          Math.abs(event.clientY - startY) > 10
-        ) clearTimeout(timer);
+          timer &&
+          Math.hypot(event.clientX - startX, event.clientY - startY) >
+            LONG_PRESS_MOVE_PX
+        ) clearPress();
       });
       ['pointerup', 'pointercancel', 'pointerleave'].forEach(function (name) {
-        list.addEventListener(name, function () { clearTimeout(timer); });
+        list.addEventListener(name, clearPress);
       });
       list.addEventListener('contextmenu', function (event) {
         if (event.target.closest('[data-card-id]')) event.preventDefault();
@@ -2471,6 +2519,10 @@
       closeActionSheet();
       if (action === 'delete' && id) deleteItem(id);
       else if (action === 'select' && id) enterSelectMode(id);
+      else if (action === 'open' && id) {
+        var target = findItem(id);
+        if (target) window.open(target.url, '_blank', 'noopener');
+      }
     });
 
 

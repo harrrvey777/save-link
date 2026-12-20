@@ -5,7 +5,7 @@
  * Only the app shell is cached — user data lives in localStorage and is
  * never touched here.
  */
-var CACHE_NAME = 'saved-post-vault-v13';
+var CACHE_NAME = 'saved-post-vault-v14';
 var APP_SHELL = [
   './',
   './index.html',
@@ -13,7 +13,10 @@ var APP_SHELL = [
   './app.js',
   './lib/core.js',
   './manifest.webmanifest',
-  './icons/icon.svg'
+  './icons/icon.svg',
+  './icons/icon-192.png',
+  './icons/icon-512.png',
+  './icons/apple-touch-icon.png'
 ];
 
 self.addEventListener('install', function (event) {

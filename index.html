@@ -14,7 +14,7 @@
     <meta name="theme-color" content="#faf8f4" />
     <link rel="manifest" href="manifest.webmanifest" />
     <link rel="icon" href="icons/icon.svg" type="image/svg+xml" />
-    <link rel="apple-touch-icon" href="icons/icon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png" />
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
@@ -448,6 +448,7 @@
       <div class="action-sheet-backdrop" data-sheet-close></div>
       <div class="action-sheet-panel" role="menu" aria-label="收藏操作">
         <p id="actionSheetTitle" class="action-sheet-title"></p>
+        <button type="button" class="action-sheet-btn" data-sheet-action="open">開啟原貼文 ↗</button>
         <button type="button" class="action-sheet-btn" data-sheet-action="select">多選刪除</button>
         <button type="button" class="action-sheet-btn danger" data-sheet-action="delete">刪除這篇</button>
         <button type="button" class="action-sheet-btn" data-sheet-action="cancel">取消</button>
