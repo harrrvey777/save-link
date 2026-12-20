@@ -1,0 +1,1798 @@
+/*
+ * Saved Post Vault — optional sync backend (Cloudflare Worker + D1).
+ *
+ * This is YOUR backend: you deploy it to your own free Cloudflare account,
+ * and only requests carrying your bearer token can read or write.
+ * The token is a Worker secret (API_TOKEN) — never hardcode it here and
+ * never commit it to git. See README.md for deployment steps.
+ *
+ * Endpoints (all JSON, CORS enabled for the GitHub Pages frontend):
+ *   GET    /health       -> { ok: true }            (no auth)
+ *   GET    /items        -> { items: [...] }        (auth)
+ *   POST   /items        -> create, deduped by URL  (auth)
+ *                           body: { url, source?, title?, text?, ... }
+ *                           201 { item, created: true }
+ *                           200 { item, created: false, duplicate: true }
+ *   PUT    /items/:id    -> update fields           (auth)
+ *   DELETE /items/:id    -> delete                  (auth)
+ *   POST   /media/resolve -> extract image/video URLs + 主旨 metadata
+ *                           (title/summary/author) from public IG/Threads
+ *                           post pages (auth, max 50 URLs)
+ *                           body: { urls: [...] }
+ *                           200 { results: [{ url, ok, media, title,
+ *                                             summary, author, error }] }
+ *   POST   /items/:id/reanalyze -> re-fetch + AI summary/category (auth)
+ *   POST   /items/:id/upload    -> screenshot/video/audio fallback (auth,
+ *                                  multipart form field: file)
+ *   POST   /upload              -> same, creates/finds item from url field
+ *   POST   /items also schedules background enrichment (waitUntil):
+ *   caption/author/preview, Whisper transcript for reachable video, and
+ *   Workers AI summary/key points/auto-category. Restricted posts that
+ *   cannot be fetched are marked fetch_status=failed, never faked.
+ */
+
+const STATUSES = ['待看', '研究中', '已整理', '封存'];
+export const CATEGORIES = ['釜山', '心理', '美食', '料理', '程式'];
+const TEXT_MODELS = [
+  '@cf/qwen/qwen3.8-27b',
+  '@cf/google/gemma-4-26b-a4b-it',
+  '@cf/meta/llama-3.3-70b-instruct-fp8-fast'
+];
+const WHISPER_MODEL = '@cf/openai/whisper-large-v3-turbo';
+const WHISPER_FALLBACK_MODEL = '@cf/openai/whisper';
+const VISION_MODEL = '@cf/meta/llama-3.2-11b-vision-instruct';
+export const MAX_VIDEO_BYTES = 25 * 1024 * 1024;
+export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_PREVIEW_DATA_URL = 900000;
+
+/* Additive columns (migration 0002). ensureSchema() also adds them at
+ * runtime so deploy order (Worker before/after D1 migration) is safe. */
+const NEW_COLUMNS = {
+  preview_url: "TEXT NOT NULL DEFAULT ''",
+  ai_summary: "TEXT NOT NULL DEFAULT ''",
+  key_points: "TEXT NOT NULL DEFAULT '[]'",
+  transcript: "TEXT NOT NULL DEFAULT ''",
+  caption: "TEXT NOT NULL DEFAULT ''",
+  fetch_status: "TEXT NOT NULL DEFAULT 'pending'",
+  analysis_status: "TEXT NOT NULL DEFAULT 'pending'",
+  media_type: "TEXT NOT NULL DEFAULT ''",
+  fetch_error: "TEXT NOT NULL DEFAULT ''"
+};
+const schemaReadyByEnv = new WeakMap();
+export function ensureSchema(env) {
+  if (!env || !env.DB) return Promise.resolve();
+  let ready = schemaReadyByEnv.get(env);
+  if (!ready) {
+    ready = (async () => {
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS items (
+          id TEXT PRIMARY KEY, url TEXT NOT NULL,
+          dedupe_key TEXT NOT NULL UNIQUE,
+          platform TEXT NOT NULL DEFAULT 'other',
+          author TEXT NOT NULL DEFAULT '', type TEXT NOT NULL DEFAULT '',
+          post_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '',
+          notes TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '[]',
+          collection TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT '待看',
+          priority TEXT NOT NULL DEFAULT '中',
+          review_date TEXT NOT NULL DEFAULT '',
+          source TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL, last_reviewed_at TEXT NOT NULL DEFAULT ''
+        )`
+      ).run();
+      for (const [column, definition] of Object.entries(NEW_COLUMNS)) {
+        try {
+          await env.DB.prepare(
+            `ALTER TABLE items ADD COLUMN ${column} ${definition}`
+          ).run();
+        } catch (err) {
+          if (!/duplicate column|already exists/i.test(String(err && err.message))) throw err;
+        }
+      }
+    })();
+    schemaReadyByEnv.set(env, ready);
+  }
+  return ready;
+}
+const PRIORITIES = ['高', '中', '低'];
+const TRACKING_PARAMS = new Set([
+  'igsh',
+  'igshid',
+  'fbclid',
+  'gclid',
+  'mc_cid',
+  'mc_eid',
+  'ref',
+  'ref_src',
+  'share_id',
+  'si',
+  'feature'
+]);
+
+/* ---------- URL parsing (mirrors lib/core.js; keep in sync) ---------- */
+
+export function extractUrls(text) {
+  if (!text) return [];
+  const matches =
+    String(text).match(
+      /https?:\/\/[^\s<>\"'）」】\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]+/gi
+    ) || [];
+  return matches
+    .map((raw) => raw.replace(/[.,;:!?。，；：！？)\]}>]+$/g, ''))
+    .filter(Boolean);
+}
+
+export function normalizeUrl(raw) {
+  if (!raw) return '';
+  let value = String(raw).trim();
+  if (!value) return '';
+  if (!/^https?:\/\//i.test(value)) {
+    if (/^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(value)) value = 'https://' + value;
+    else return '';
+  }
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return '';
+  }
+  url.protocol = 'https:';
+  url.hostname = url.hostname.toLowerCase().replace(/^www\./, '');
+  url.hash = '';
+  const keep = [];
+  url.searchParams.forEach((v, k) => {
+    const name = k.toLowerCase();
+    if (!name.startsWith('utm_') && !TRACKING_PARAMS.has(name))
+      keep.push([k, v]);
+  });
+  url.search = '';
+  keep.forEach(([k, v]) => url.searchParams.append(k, v));
+  let out = url.toString();
+  if (url.pathname.length > 1 && !out.includes('?'))
+    out = out.replace(/\/$/, '');
+  return out;
+}
+
+function cleanHandle(handle) {
+  return handle ? String(handle).replace(/^@/, '').trim().toLowerCase() : '';
+}
+
+export function parsePostUrl(raw) {
+  const url = normalizeUrl(raw);
+  const result = { url, platform: 'other', author: '', type: '', postId: '' };
+  if (!url) return result;
+  const parsed = new URL(url);
+  const host = parsed.hostname;
+  const segments = parsed.pathname
+    .split('/')
+    .filter(Boolean)
+    .map((s) => {
+      try {
+        return decodeURIComponent(s);
+      } catch {
+        return s;
+      }
+    });
+
+  if (host === 'instagram.com' || host.endsWith('.instagram.com')) {
+    result.platform = 'instagram';
+    const igTypes = {
+      p: '貼文',
+      reel: 'Reel',
+      reels: 'Reel',
+      tv: '影片',
+      stories: '限時動態'
+    };
+    if (segments.length >= 2 && igTypes[segments[0]]) {
+      result.type = igTypes[segments[0]];
+      if (segments[0] === 'stories') {
+        result.author = cleanHandle(segments[1]);
+        result.postId = segments[2] || '';
+      } else {
+        result.postId = segments[1];
+      }
+    } else if (segments.length >= 3 && igTypes[segments[1]]) {
+      result.author = cleanHandle(segments[0]);
+      result.type = igTypes[segments[1]];
+      result.postId = segments[2];
+    } else if (segments.length >= 1) {
+      result.author = cleanHandle(segments[0]);
+      result.type = '帳號';
+    }
+  } else if (
+    host === 'threads.net' ||
+    host.endsWith('.threads.net') ||
+    host === 'threads.com' ||
+    host.endsWith('.threads.com')
+  ) {
+    result.platform = 'threads';
+    if (
+      segments.length >= 3 &&
+      segments[0].startsWith('@') &&
+      segments[1] === 'post'
+    ) {
+      result.author = cleanHandle(segments[0]);
+      result.type = '貼文';
+      result.postId = segments[2];
+    } else if (segments.length >= 2 && segments[0] === 't') {
+      result.type = '貼文';
+      result.postId = segments[1];
+    } else if (segments.length >= 1 && segments[0].startsWith('@')) {
+      result.author = cleanHandle(segments[0]);
+      result.type = '帳號';
+    }
+  } else {
+    result.type = '連結';
+  }
+  return result;
+}
+
+export function dedupeKey(rawUrl) {
+  const parsed = parsePostUrl(rawUrl);
+  if (parsed.platform !== 'other' && parsed.postId) {
+    return `${parsed.platform}:${parsed.postId}`;
+  }
+  return `url:${parsed.url}`;
+}
+
+/* ---------- item shaping ---------- */
+
+function normalizeTags(input) {
+  const parts = Array.isArray(input)
+    ? input
+    : String(input || '').split(/[,，、\s]+/);
+  const seen = new Set();
+  const out = [];
+  for (const part of parts) {
+    const tag = String(part).trim().replace(/^#/, '');
+    if (tag && !seen.has(tag)) {
+      seen.add(tag);
+      out.push(tag);
+    }
+  }
+  return out;
+}
+
+/* Accept { url } or share-style { text } / { title } containing the link. */
+function resolveSharedUrl(body) {
+  return (
+    extractUrls(body.url)[0] ||
+    extractUrls(body.text)[0] ||
+    extractUrls(body.title)[0] ||
+    normalizeUrl(body.url) ||
+    ''
+  );
+}
+
+function parseJsonArray(value) {
+  if (Array.isArray(value)) return value.map(String).filter(Boolean);
+  try {
+    const parsed = JSON.parse(value || '[]');
+    return Array.isArray(parsed) ? parsed.map(String).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+function rowToItem(row) {
+  const tags = parseJsonArray(row.tags);
+  return {
+    id: row.id,
+    url: row.url,
+    platform: row.platform,
+    author: row.author || '',
+    type: row.type || '',
+    postId: row.post_id || '',
+    title: row.title || '',
+    notes: row.notes || '',
+    tags: Array.isArray(tags) ? tags : [],
+    collection: row.collection || '',
+    status: row.status || '待看',
+    priority: row.priority || '中',
+    reviewDate: row.review_date || '',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    lastReviewedAt: row.last_reviewed_at || '',
+    source: row.source || '',
+    previewUrl: row.preview_url || '',
+    aiSummary: row.ai_summary || '',
+    keyPoints: parseJsonArray(row.key_points),
+    transcript: row.transcript || '',
+    caption: row.caption || '',
+    fetchStatus: row.fetch_status || 'pending',
+    analysisStatus: row.analysis_status || 'pending',
+    mediaType: row.media_type || '',
+    fetchError: row.fetch_error || '',
+    isDemo: false
+  };
+}
+
+/* ---------- HTTP helpers ---------- */
+
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+  'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+  'Access-Control-Max-Age': '86400'
+};
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...CORS_HEADERS
+    }
+  });
+}
+
+function isAuthorized(request, env) {
+  if (!env.API_TOKEN) return false; // fail closed when the secret is unset
+  const header = request.headers.get('Authorization') || '';
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  if (!match) return false;
+  // Constant-time-ish comparison.
+  const provided = match[1].trim();
+  const expected = String(env.API_TOKEN);
+  if (provided.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < provided.length; i++) {
+    diff |= provided.charCodeAt(i) ^ expected.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+/* ---------- media extraction (batch download) ---------- */
+
+export const MEDIA_RESOLVE_MAX_URLS = 50;
+const MEDIA_PER_POST_MAX = 20;
+const BROWSER_UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+/* Only IG/Threads post pages may be fetched by /media/resolve. */
+export function isAllowedPostUrl(raw) {
+  let url;
+  try {
+    url = new URL(String(raw || ''));
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return false;
+  const host = url.hostname.toLowerCase();
+  return (
+    host === 'instagram.com' ||
+    host.endsWith('.instagram.com') ||
+    host === 'threads.com' ||
+    host.endsWith('.threads.com') ||
+    host === 'threads.net' ||
+    host.endsWith('.threads.net')
+  );
+}
+
+/* Only Meta CDN hosts count as post media in resolve results. */
+export function isAllowedMediaUrl(raw) {
+  let url;
+  try {
+    url = new URL(String(raw || ''));
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'https:') return false;
+  const host = url.hostname.toLowerCase();
+  return (
+    host === 'cdninstagram.com' ||
+    host.endsWith('.cdninstagram.com') ||
+    host === 'fbcdn.net' ||
+    host.endsWith('.fbcdn.net')
+  );
+}
+
+function unescapeMediaText(text) {
+  return String(text || '')
+    .replace(/\\u0026/gi, '&')
+    .replace(/\\\//g, '/')
+    .replace(/&amp;/gi, '&')
+    .replace(/&#0?38;/g, '&')
+    .replace(/&quot;/gi, '"');
+}
+
+function mediaTypeOf(url) {
+  const path = (() => {
+    try {
+      return new URL(url).pathname.toLowerCase();
+    } catch {
+      return String(url).toLowerCase();
+    }
+  })();
+  if (/\.(mp4|mov|webm|m4v)$/.test(path)) return 'video';
+  return 'image';
+}
+
+/* Parse one JSON-ish candidate object list: [{width,height,url}, ...]. */
+function parseCandidates(segment) {
+  const out = [];
+  const objectRe = /\{[^{}]*\}/g;
+  let match;
+  while ((match = objectRe.exec(segment))) {
+    const obj = match[0];
+    const urlMatch = obj.match(/"(?:url|src)"\s*:\s*"([^"]+)"/);
+    if (!urlMatch) continue;
+    const width = Number((obj.match(/"(?:width|config_width)"\s*:\s*(\d+)/) || [])[1] || 0);
+    const height = Number((obj.match(/"(?:height|config_height)"\s*:\s*(\d+)/) || [])[1] || 0);
+    out.push({ url: unescapeMediaText(urlMatch[1]), width, height });
+  }
+  return out;
+}
+
+function bestCandidate(candidates) {
+  let best = null;
+  for (const c of candidates) {
+    if (!best || c.width * c.height > best.width * best.height) best = c;
+  }
+  return best;
+}
+
+/*
+ * Extract media URLs from a public IG/Threads post page's HTML.
+ * Pure function (fixture-testable). Strategy:
+ *   1. Embedded JSON: image_versions2.candidates / video_versions /
+ *      display_resources / display_url (IG + Threads share this schema,
+ *      carousel children each carry their own blocks).
+ *   2. Fallback: og:video / og:image / twitter:image meta tags.
+ * Results are filtered to Meta CDN hosts and deduped by URL pathname
+ * (signed query strings differ between copies of the same file).
+ */
+export function extractMediaFromHtml(html) {
+  const text = unescapeMediaText(html);
+  const structured = [];
+
+  const collect = (re, type) => {
+    let match;
+    while ((match = re.exec(text))) {
+      const best = bestCandidate(parseCandidates(match[1]));
+      if (best) {
+        structured.push({
+          url: best.url,
+          type,
+          width: best.width || undefined,
+          height: best.height || undefined
+        });
+      }
+    }
+  };
+  collect(/"image_versions2"\s*:\s*\{\s*"candidates"\s*:\s*\[([^\]]*)\]/g, 'image');
+  collect(/"display_resources"\s*:\s*\[([^\]]*)\]/g, 'image');
+  collect(/"video_versions"\s*:\s*\[([^\]]*)\]/g, 'video');
+
+  const thumbRe =
+    /"(?:thumbnail_url|preview_url|poster_url|image_url)"\s*:\s*"([^"]+)"/g;
+  let thumbMatch;
+  while ((thumbMatch = thumbRe.exec(text))) {
+    structured.push({ url: thumbMatch[1], type: 'image' });
+  }
+
+  const displayRe = /"display_url"\s*:\s*"([^"]+)"/g;
+  let displayMatch;
+  while ((displayMatch = displayRe.exec(text))) {
+    structured.push({ url: displayMatch[1], type: 'image' });
+  }
+
+  let media = structured;
+  const needsOgFallback =
+    media.length === 0 ||
+    !media.some((m) => m.type === 'image') ||
+    !media.some((m) => m.type === 'video');
+  if (needsOgFallback) {
+    const ogMedia = [];
+    const metaRe =
+      /<meta[^>]+(?:property|name)\s*=\s*"(og:video(?::secure_url|:url)?|og:image(?::secure_url)?|twitter:image|twitter:player:stream)"[^>]+content\s*=\s*"([^"]+)"/gi;
+    const metaReAlt =
+      /<meta[^>]+content\s*=\s*"([^"]+)"[^>]+(?:property|name)\s*=\s*"(og:video(?::secure_url|:url)?|og:image(?::secure_url)?|twitter:image|twitter:player:stream)"/gi;
+    let m;
+    while ((m = metaRe.exec(text))) {
+      ogMedia.push({
+        url: m[2],
+        type: /video|stream/.test(m[1]) ? 'video' : mediaTypeOf(m[2])
+      });
+    }
+    while ((m = metaReAlt.exec(text))) {
+      ogMedia.push({
+        url: m[1],
+        type: /video|stream/.test(m[2]) ? 'video' : mediaTypeOf(m[1])
+      });
+    }
+    // Keep structured media first; og tags only fill the missing kind
+    // (e.g. a reel's og:image cover when only video_versions parsed).
+    for (const candidate of ogMedia) {
+      if (!media.some((m) => m.type === candidate.type)) media.push(candidate);
+    }
+  }
+
+  const seen = new Set();
+  const out = [];
+  for (const item of media) {
+    if (!item.url || !isAllowedMediaUrl(item.url)) continue;
+    let key;
+    try {
+      const parsed = new URL(item.url);
+      key = parsed.hostname + parsed.pathname;
+    } catch {
+      continue;
+    }
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+    if (out.length >= MEDIA_PER_POST_MAX) break;
+  }
+  return out;
+}
+
+
+/* ---------- metadata extraction (auto 主旨) ---------- */
+
+function decodeHtmlEntities(text) {
+  return String(text || '')
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) =>
+      String.fromCodePoint(parseInt(hex, 16))
+    )
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'")
+    .replace(/&#0?39;/g, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&');
+}
+
+/* Decode a JSON string body captured from embedded page JSON. */
+function decodeJsonString(raw) {
+  try {
+    return JSON.parse('"' + raw + '"');
+  } catch {
+    return String(raw || '')
+      .replace(/\\u([0-9a-f]{4})/gi, (_, hex) =>
+        String.fromCharCode(parseInt(hex, 16))
+      )
+      .replace(/\\\//g, '/')
+      .replace(/\\n/g, '\n')
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, '\\');
+  }
+}
+
+function metaContent(html, names) {
+  const wanted = new Set(names);
+  const tagRe = /<meta\b[^>]*>/gi;
+  let tag;
+  while ((tag = tagRe.exec(html))) {
+    const attrs = {};
+    const attrRe = /([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+    let attr;
+    while ((attr = attrRe.exec(tag[0]))) {
+      attrs[attr[1].toLowerCase()] = attr[2] !== undefined ? attr[2] : attr[3];
+    }
+    const key = (attrs.property || attrs.name || '').toLowerCase();
+    if (wanted.has(key) && attrs.content) {
+      return decodeHtmlEntities(attrs.content).trim();
+    }
+  }
+  return '';
+}
+
+function firstJsonString(html, patterns) {
+  for (const re of patterns) {
+    const match = html.match(re);
+    if (match && match[1]) {
+      const value = decodeJsonString(match[1]).trim();
+      if (value) return value;
+    }
+  }
+  return '';
+}
+
+function embeddedCaption(html) {
+  const caption = firstJsonString(html, [
+    /"edge_media_to_caption"\s*:\s*\{\s*"edges"\s*:\s*\[\s*\{\s*"node"\s*:\s*\{\s*"text"\s*:\s*"((?:\\.|[^"\\])*)"/,
+    /"caption"\s*:\s*\{[^{}]*?"text"\s*:\s*"((?:\\.|[^"\\])*)"/
+  ]);
+  if (caption) return caption;
+  // Threads text posts sometimes carry the text as plaintext fragments.
+  const fragments = [];
+  const fragmentRe = /"plaintext"\s*:\s*"((?:\\.|[^"\\])*)"/g;
+  let match;
+  while ((match = fragmentRe.exec(html)) && fragments.length < 20) {
+    const value = decodeJsonString(match[1]);
+    if (value.trim()) fragments.push(value);
+  }
+  if (fragments.length) return fragments.join('').trim();
+  return firstJsonString(html, [
+    /"accessibility_caption"\s*:\s*"((?:\\.|[^"\\])*)"/
+  ]);
+}
+
+function embeddedAuthor(html, metaTitle, url) {
+  const fromJson = firstJsonString(html, [
+    /"owner"\s*:\s*\{[^{}]*?"username"\s*:\s*"((?:\\.|[^"\\])*)"/,
+    /"user"\s*:\s*\{[^{}]*?"username"\s*:\s*"((?:\\.|[^"\\])*)"/,
+    /"username"\s*:\s*"((?:\\.|[^"\\])*)"/
+  ]);
+  if (fromJson) return cleanHandle(fromJson);
+  const atHandle = String(metaTitle || '').match(/\(@([\w.]+)\)/);
+  if (atHandle) return cleanHandle(atHandle[1]);
+  const igHandle = String(metaTitle || '').match(
+    /^([\w.]+)(?:\s*\([^)]*\))?\s+on Instagram/i
+  );
+  if (igHandle) return cleanHandle(igHandle[1]);
+  return parsePostUrl(url || '').author || '';
+}
+
+/*
+ * Turn a raw caption / og:description into clean text: strip the IG
+ * "N likes, M comments - user on Instagram: " boilerplate, surrounding
+ * quotes, and trailing hashtag blocks. Line breaks are preserved so the
+ * title can come from the first meaningful line.
+ */
+export function cleanCaptionText(raw) {
+  let text = decodeHtmlEntities(String(raw || ''))
+    .replace(/\r\n?/g, '\n')
+    .trim();
+  if (!text) return '';
+
+  const boilerplate = text.match(
+    /^(?:[\d,.]+\s+likes?,\s*[\d,.]+\s+comments?\s*-\s*)?[\w.]+\s+on Instagram\s*:\s*([\s\S]*)$/i
+  );
+  if (boilerplate) text = boilerplate[1].trim();
+  const zhBoilerplate = text.match(
+    /^[\d,.]+\s+likes?,\s*[\d,.]+\s+comments?\s*-\s*[\w.]+\s+於\s+[^:：]+[:：]\s*([\s\S]*)$/i
+  );
+  if (zhBoilerplate) text = zhBoilerplate[1].trim();
+  text = text.replace(/^["“「『]([\s\S]*)["”」』]$/, '$1').trim();
+
+  // Drop trailing lines that are only hashtags / mentions, then any
+  // trailing run of hashtags on the last remaining line.
+  const lines = text.split('\n').map((line) => line.trim());
+  while (lines.length) {
+    const last = lines[lines.length - 1];
+    if (!last || /^(?:[#@][\w\u4e00-\u9fff.]+\s*)+$/u.test(last)) {
+      lines.pop();
+    } else {
+      break;
+    }
+  }
+  text = lines.join('\n').trim();
+  text = text.replace(/(?:\s+#[^\s#]+)+\s*$/u, '').trim();
+  return text;
+}
+
+function isBoilerplateTitle(text) {
+  return (
+    !text ||
+    /^(instagram|threads)$/i.test(text) ||
+    /\bon (instagram|threads)\.?$/i.test(text) ||
+    /^photo by\b/i.test(text) ||
+    /^may be an image\b/i.test(text)
+  );
+}
+
+function truncateText(text, max) {
+  const value = String(text || '').trim();
+  if (value.length <= max) return value;
+  const cut = value.slice(0, max);
+  const boundary = Math.max(
+    cut.lastIndexOf('。'),
+    cut.lastIndexOf('！'),
+    cut.lastIndexOf('？'),
+    cut.lastIndexOf('. '),
+    cut.lastIndexOf(' ')
+  );
+  return (boundary > max * 0.5 ? cut.slice(0, boundary + 1) : cut).trim() + '…';
+}
+
+function deriveTitle(cleaned) {
+  if (!cleaned) return '';
+  for (const line of cleaned.split('\n')) {
+    const candidate = line.trim();
+    // Skip hashtag/mention-only, emoji/punctuation-only, and boilerplate lines.
+    if (!candidate) continue;
+    if (/^(?:[#@][\w\u4e00-\u9fff.]+\s*)+$/u.test(candidate)) continue;
+    if (!/[\p{L}\p{N}]/u.test(candidate)) continue;
+    if (isBoilerplateTitle(candidate)) continue;
+    return truncateText(candidate, 60);
+  }
+  return '';
+}
+
+/*
+ * Extract 主旨 metadata from a public IG/Threads post page's HTML.
+ * Pure function (fixture-testable). The summary is extractive — the
+ * cleaned caption/description truncated — not an AI rewrite.
+ */
+export function extractMetadataFromHtml(html, url = '') {
+  const text = String(html || '');
+  const ogTitle = metaContent(text, ['og:title', 'twitter:title']);
+  const ogDescription = metaContent(text, [
+    'og:description',
+    'twitter:description',
+    'description'
+  ]);
+  const author =
+    embeddedAuthor(text, ogTitle, url) ||
+    cleanHandle(metaContent(text, ['author']));
+
+  const candidates = [
+    embeddedCaption(text),
+    ogDescription
+  ]
+    .map(cleanCaptionText)
+    .filter((value) => value && !isBoilerplateTitle(value));
+  const caption = candidates[0] || '';
+
+  let title = deriveTitle(caption);
+  if (!title && !isBoilerplateTitle(ogTitle)) {
+    title = truncateText(cleanCaptionText(ogTitle), 60);
+  }
+  const summary = caption
+    ? truncateText(caption.replace(/\s*\n\s*/g, ' '), 300)
+    : '';
+  return { title, summary, author, caption: caption.slice(0, 6000) };
+}
+
+const CRAWLER_UA =
+  'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)';
+const MOBILE_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) ' +
+  'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
+
+/* Strip share-tracking params (xmt, gwpx, igsh…) — they can trigger
+ * platform rate-limit/login responses and are never needed to fetch. */
+function cleanPostUrl(raw) {
+  try {
+    const url = new URL(String(raw || ''));
+    url.search = '';
+    url.hash = '';
+    return url.toString();
+  } catch {
+    return String(raw || '');
+  }
+}
+
+function htmlUsefulness(html) {
+  const text = String(html || '');
+  let score = 0;
+  if (/property="og:(title|description)"/.test(text)) score += 2;
+  if (/property="og:(image|video)"/.test(text)) score += 3;
+  if (/"caption"\s*:\s*\{\s*"text"/.test(text)) score += 3;
+  if (/image_versions2|video_versions|display_resources/.test(text)) score += 3;
+  if (/加入 Threads|Threads • 登入|Log in to Instagram/.test(text)) score -= 2;
+  return score;
+}
+
+async function fetchPostHtml(url, fetchImpl, timeoutMs = 15000) {
+  const clean = cleanPostUrl(url);
+  const attempts = [
+    { target: clean, ua: CRAWLER_UA },
+    { target: clean, ua: BROWSER_UA },
+    { target: clean, ua: MOBILE_UA }
+  ];
+  let best = null;
+  let lastError = '連不上貼文頁面（逾時或網路錯誤）';
+  for (const attempt of attempts) {
+    let response;
+    try {
+      response = await fetchImpl(attempt.target, {
+        headers: {
+          'User-Agent': attempt.ua,
+          Accept:
+            'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8'
+        },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+    } catch {
+      continue;
+    }
+    if (!response.ok) {
+      lastError = `貼文頁面回傳 HTTP ${response.status}（可能已被刪除或平台擋下）`;
+      if (response.status === 429) break; // rate-limited: don't retry other UAs
+      continue;
+    }
+    const html = await response.text();
+    const score = htmlUsefulness(html);
+    if (!best || score > best.score) best = { html, score };
+    if (score >= 8) break; // caption + media markers: good enough
+  }
+  if (!best) return { ok: false, html: '', error: lastError };
+  return { ok: true, html: best.html, error: '' };
+}
+
+/*
+ * Best-effort: fill empty title/notes/author on an item from its post
+ * page. Returns true when something changed. Never throws — saving a
+ * post must succeed even when the platform blocks the fetch.
+ */
+async function enrichItemFields(item, fetchImpl) {
+  if (item.title && item.notes && item.author) return false;
+  if (!isAllowedPostUrl(item.url)) return false;
+  try {
+    const fetched = await fetchPostHtml(item.url, fetchImpl, 10000);
+    if (!fetched.ok) return false;
+    const meta = extractMetadataFromHtml(fetched.html, item.url);
+    let changed = false;
+    if (!item.title && meta.title) {
+      item.title = meta.title;
+      changed = true;
+    }
+    if (!item.notes && meta.summary) {
+      item.notes = meta.summary;
+      changed = true;
+    }
+    if (!item.author && meta.author) {
+      item.author = meta.author;
+      changed = true;
+    }
+    return changed;
+  } catch {
+    return false;
+  }
+}
+
+
+/* ---------- AI analysis + background enrichment ---------- */
+
+function bytesToBase64(bytes) {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+const CATEGORY_KEYWORDS = [
+  ['釜山', /釜山|busan|부산|海雲台|西面|廣安里|南浦洞/i],
+  ['心理', /心理|關係|伴侶|情侶|吵架|分手|情感|人生|勵志|療癒|焦慮|溝通/i],
+  ['料理', /食譜|料理|做法|氣炸|蛤蜊|烹飪|食材|調味|烤箱|電鍋/i],
+  ['美食', /美食|餐廳|燒肉|生魚片|拉麵|壽司|omakase|咖啡|小吃|好吃|必吃/i],
+  ['程式', /程式|github|ai 工具|程式代理|repo|軟體|開發|api|自動化/i]
+];
+
+export function classifyByKeywords(text) {
+  const value = String(text || '');
+  for (const [category, re] of CATEGORY_KEYWORDS) {
+    if (re.test(value)) return category;
+  }
+  return '';
+}
+
+function extractiveAnalysis(text) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  const sentences = clean
+    .split(/(?<=[。！？.!?])\s+|\n+/)
+    .map((part) => part.trim())
+    .filter((part) => part.length >= 8);
+  return {
+    summary: truncateText(clean, 280),
+    keyPoints: sentences.slice(0, 5).map((part) => truncateText(part, 120)),
+    category: classifyByKeywords(clean),
+    title: ''
+  };
+}
+
+function parseAiJson(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'object') {
+    if (raw.summary || raw.keyPoints || raw.category) return raw;
+    const choice =
+      raw.choices && raw.choices[0] &&
+      (raw.choices[0].message || raw.choices[0].delta || raw.choices[0]);
+    raw =
+      raw.response ||
+      raw.text ||
+      raw.output_text ||
+      (choice && (choice.content || choice.text)) ||
+      (raw.result && (raw.result.response || raw.result.text)) ||
+      JSON.stringify(raw);
+    if (raw && typeof raw === 'object') return parseAiJson(raw);
+    if (Array.isArray(raw)) {
+      raw = raw.map((part) => part.text || part.content || '').join('');
+    }
+  }
+  const text = String(raw || '');
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start === -1 || end <= start) return null;
+  try {
+    return JSON.parse(text.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+}
+
+function normalizeAnalysis(value, fallbackText) {
+  const fallback = extractiveAnalysis(fallbackText);
+  if (!value || typeof value !== 'object') return { ...fallback, ai: false };
+  const keyPoints = Array.isArray(value.keyPoints)
+    ? value.keyPoints.map((v) => truncateText(String(v || ''), 160)).filter(Boolean).slice(0, 8)
+    : [];
+  return {
+    summary: truncateText(String(value.summary || fallback.summary || ''), 600),
+    keyPoints: keyPoints.length ? keyPoints : fallback.keyPoints,
+    category: CATEGORIES.includes(value.category)
+      ? value.category
+      : fallback.category,
+    title: truncateText(String(value.title || ''), 60),
+    ai: Boolean(value.summary || keyPoints.length)
+  };
+}
+
+/* Workers AI text summary. No AI binding / quota exhausted / model error
+ * all degrade to the extractive summary — saving never depends on AI. */
+export async function analyzeText(env, input) {
+  const text = [
+    input.title ? `標題：${input.title}` : '',
+    input.author ? `作者：@${input.author}` : '',
+    input.caption ? `貼文文字：\n${input.caption}` : '',
+    input.transcript ? `影片逐字稿：\n${input.transcript}` : '',
+    input.extraText ? `補充內容：\n${input.extraText}` : ''
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+    .slice(0, 12000);
+  const plainText = [input.caption, input.transcript, input.extraText]
+    .filter(Boolean)
+    .join('\n')
+    .slice(0, 12000);
+  if (!text.trim()) return { summary: '', keyPoints: [], category: '', title: '', ai: false };
+  if (!env || !env.AI || typeof env.AI.run !== 'function') {
+    return { ...extractiveAnalysis(plainText || text), ai: false };
+  }
+  const messages = [
+    {
+      role: 'system',
+      content:
+        '你是收藏整理助理。只根據提供的貼文文字或逐字稿，用繁體中文整理。' +
+        '不要捏造店名、地址、價格或內容。分類只能從「釜山、心理、美食、料理、程式」選一個，' +
+        '不確定就回傳空字串。只回傳 JSON，不要 Markdown。'
+    },
+    {
+      role: 'user',
+      content:
+        '請輸出 {"title":"60字內標題","summary":"2-4句摘要",' +
+        '"keyPoints":["重點1","重點2"],"category":"分類或空字串"}。\n\n' +
+        text
+    }
+  ];
+  for (const model of TEXT_MODELS) {
+    try {
+      const response = await env.AI.run(model, {
+        messages,
+        max_tokens: 700,
+        temperature: 0.2
+      });
+      const parsed = parseAiJson(response);
+      if (!parsed || !(parsed.summary || parsed.keyPoints)) {
+        console.error(
+          'Workers AI text model unparseable',
+          model,
+          JSON.stringify(response).slice(0, 500)
+        );
+      }
+      if (parsed && (parsed.summary || parsed.keyPoints)) {
+        return normalizeAnalysis(parsed, plainText || text);
+      }
+    } catch (err) {
+      console.error('Workers AI text model failed', model, String(err && err.message || err));
+    }
+  }
+  return { ...extractiveAnalysis(plainText || text), ai: false };
+}
+
+export async function transcribeBytes(env, bytes) {
+  if (!env || !env.AI || typeof env.AI.run !== 'function') return '';
+  if (!bytes || bytes.length === 0 || bytes.length > MAX_VIDEO_BYTES) return '';
+  try {
+    const response = await env.AI.run(WHISPER_MODEL, {
+      audio: bytesToBase64(bytes),
+      task: 'transcribe',
+      vad_filter: true
+    });
+    if (response && response.text) return String(response.text).trim();
+  } catch {
+    /* fall through to the original Whisper model */
+  }
+  try {
+    const response = await env.AI.run(WHISPER_FALLBACK_MODEL, {
+      audio: [...bytes]
+    });
+    return response && response.text ? String(response.text).trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+async function downloadMediaBytes(url, fetchImpl) {
+  if (!isAllowedMediaUrl(url)) return null;
+  try {
+    const response = await fetchImpl(url, {
+      headers: {
+        'User-Agent': BROWSER_UA,
+        Referer: 'https://www.instagram.com/'
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(30000)
+    });
+    if (!response.ok) return null;
+    const declared = Number(response.headers.get('content-length') || 0);
+    if (declared > MAX_VIDEO_BYTES) return null;
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength > MAX_VIDEO_BYTES) return null;
+    return new Uint8Array(buffer);
+  } catch {
+    return null;
+  }
+}
+
+async function updateItemColumns(env, id, columns) {
+  const entries = Object.entries(columns);
+  if (!entries.length) return;
+  const sets = entries.map(([column]) => `${column} = ?`).join(', ');
+  await env.DB.prepare(`UPDATE items SET ${sets} WHERE id = ?`)
+    .bind(...entries.map(([, value]) => value), id)
+    .run();
+}
+
+async function loadItemRow(env, id) {
+  return env.DB.prepare('SELECT * FROM items WHERE id = ?').bind(id).first();
+}
+
+/*
+ * Full enrichment for one saved item: fetch post page -> preview/caption/
+ * media -> Whisper transcript when a reachable video is small enough ->
+ * AI summary/key points/category. Existing user fields are preserved;
+ * a curated ai_summary is preserved unless force=true (重新分析).
+ */
+export async function enrichAndAnalyzeItem(env, id, fetchImpl = fetch, options = {}) {
+  const row = await loadItemRow(env, id);
+  if (!row) return null;
+  const item = rowToItem(row);
+  const now = new Date().toISOString();
+  await updateItemColumns(env, id, {
+    fetch_status: 'fetching',
+    analysis_status: 'analyzing',
+    updated_at: now
+  });
+
+  let fetchStatus = 'failed';
+  let fetchError = '';
+  let media = [];
+  let meta = { title: '', summary: '', author: '', caption: '' };
+  if (isAllowedPostUrl(item.url)) {
+    const fetched = await fetchPostHtml(item.url, fetchImpl, 15000);
+    if (fetched.ok) {
+      media = extractMediaFromHtml(fetched.html);
+      meta = extractMetadataFromHtml(fetched.html, item.url);
+      const loginWall =
+        /accounts\/login|Log in to Instagram|登入.*Threads/i.test(fetched.html) &&
+        media.length === 0 &&
+        !meta.caption;
+      if (loginWall) {
+        fetchError = '平台要求登入或受眾限制，後端抓不到內容；可上傳截圖或影片分析';
+      } else if (media.length || meta.caption || meta.title) {
+        fetchStatus = 'done';
+      } else {
+        fetchStatus = 'partial';
+        fetchError = '抓到頁面但沒有可解析的文字或媒體（純文字格式或平台改版）';
+      }
+    } else {
+      fetchError = fetched.error;
+    }
+  } else {
+    fetchStatus = item.caption || item.transcript ? 'uploaded' : 'not_applicable';
+  }
+
+  const preview =
+    (media.find((m) => m.type === 'image') || {}).url || item.previewUrl || '';
+  const video = media.find((m) => m.type === 'video');
+  const mediaType = video
+    ? 'video'
+    : media.length
+      ? 'image'
+      : item.mediaType || (meta.caption ? 'text' : '');
+  const caption = meta.caption || item.caption || '';
+  const preserveSummary = Boolean(item.aiSummary) && !options.force;
+
+  let transcript = item.transcript || '';
+  if (video && !preserveSummary && env.AI) {
+    const bytes = await downloadMediaBytes(video.url, fetchImpl);
+    if (bytes) {
+      const heard = await transcribeBytes(env, bytes);
+      if (heard) transcript = heard.slice(0, 30000);
+    }
+  }
+
+  let analysis = null;
+  if (!preserveSummary) {
+    analysis = await analyzeText(env, {
+      title: item.title || meta.title,
+      author: item.author || meta.author,
+      caption,
+      transcript,
+      extraText: item.notes
+    });
+  }
+
+  const columns = {
+    author: item.author || meta.author || '',
+    title: item.title || meta.title || (analysis && analysis.title) || '',
+    notes: item.notes || meta.summary || '',
+    preview_url: preview,
+    caption,
+    transcript,
+    media_type: mediaType,
+    fetch_status: fetchStatus,
+    fetch_error: fetchStatus === 'done' ? '' : fetchError,
+    updated_at: new Date().toISOString()
+  };
+  if (analysis) {
+    columns.ai_summary = analysis.summary || item.aiSummary || '';
+    columns.key_points = JSON.stringify(
+      analysis.keyPoints.length ? analysis.keyPoints : item.keyPoints
+    );
+    columns.analysis_status = analysis.summary
+      ? analysis.ai
+        ? 'done'
+        : 'partial'
+      : 'failed';
+    if (!item.collection && analysis.category) {
+      columns.collection = analysis.category;
+    }
+  } else {
+    columns.analysis_status = item.aiSummary ? 'done' : item.analysisStatus;
+  }
+  await updateItemColumns(env, id, columns);
+  const updated = await loadItemRow(env, id);
+  return updated ? rowToItem(updated) : null;
+}
+
+function scheduleEnrichment(env, id, fetchImpl, ctx, options = {}) {
+  const job = enrichAndAnalyzeItem(env, id, fetchImpl, options).catch(() => null);
+  if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(job);
+  return job;
+}
+
+async function resolveOneMedia(rawUrl, fetchImpl) {
+  const url = String(rawUrl || '');
+  const emptyMeta = { title: '', summary: '', author: '', caption: '', previewUrl: '', mediaType: '' };
+  if (!isAllowedPostUrl(url)) {
+    return {
+      url,
+      ok: false,
+      media: [],
+      ...emptyMeta,
+      error: '只支援 Instagram / Threads 貼文連結'
+    };
+  }
+  const fetched = await fetchPostHtml(url, fetchImpl);
+  if (!fetched.ok) {
+    return { url, ok: false, media: [], ...emptyMeta, error: fetched.error };
+  }
+  const media = extractMediaFromHtml(fetched.html);
+  const meta = extractMetadataFromHtml(fetched.html, url);
+  if (media.length === 0) {
+    const loginWall = /accounts\/login|Log in to Instagram|登入.*Threads/i.test(
+      fetched.html
+    );
+    return {
+      url,
+      ok: false,
+      media: [],
+      ...meta,
+      error: loginWall
+        ? '平台要求登入才能看這篇（私人帳號或被擋下），抓不到媒體'
+        : '這篇貼文找不到可下載的圖片或影片（純文字貼文或格式不支援）'
+    };
+  }
+  return {
+    url,
+    ok: true,
+    media,
+    ...meta,
+    previewUrl: (media.find((m) => m.type === 'image') || {}).url || '',
+    mediaType: media.some((m) => m.type === 'video') ? 'video' : 'image',
+    error: ''
+  };
+}
+
+async function resolveMedia(request, env, fetchImpl = fetch) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: '要求內容必須是 JSON' }, 400);
+  }
+  const urls = body && Array.isArray(body.urls) ? body.urls : null;
+  if (!urls || urls.length === 0) {
+    return json({ error: '請提供 urls 陣列' }, 400);
+  }
+  if (urls.length > MEDIA_RESOLVE_MAX_URLS) {
+    return json(
+      { error: `一次最多解析 ${MEDIA_RESOLVE_MAX_URLS} 篇，請分批或縮小篩選範圍` },
+      400
+    );
+  }
+  const results = new Array(urls.length);
+  const CONCURRENCY = 5;
+  for (let i = 0; i < urls.length; i += CONCURRENCY) {
+    const chunk = urls.slice(i, i + CONCURRENCY);
+    const settled = await Promise.all(
+      chunk.map((u) => resolveOneMedia(u, fetchImpl))
+    );
+    settled.forEach((result, j) => {
+      results[i + j] = result;
+    });
+  }
+  return json({ results });
+}
+
+/* ---------- route handlers ---------- */
+
+async function listItems(env) {
+  const { results } = await env.DB.prepare(
+    'SELECT * FROM items ORDER BY created_at DESC'
+  ).all();
+  return json({ items: (results || []).map(rowToItem) });
+}
+
+function validPreviewUrl(value) {
+  const url = String(value || '');
+  if (/^https:\/\//i.test(url)) return url.slice(0, 4000);
+  if (/^data:image\/(jpeg|png|webp);base64,/i.test(url) && url.length <= MAX_PREVIEW_DATA_URL)
+    return url;
+  return '';
+}
+
+function providedAiFields(body) {
+  return {
+    previewUrl: validPreviewUrl(body.previewUrl),
+    aiSummary: String(body.aiSummary || body.description || '').slice(0, 4000),
+    keyPoints: parseJsonArray(body.keyPoints).slice(0, 8),
+    transcript: String(body.transcript || '').slice(0, 30000),
+    caption: String(body.caption || '').slice(0, 6000),
+    mediaType: ['video', 'image', 'text'].includes(body.mediaType)
+      ? body.mediaType
+      : ''
+  };
+}
+
+async function createItem(request, env, fetchImpl = fetch, ctx = null) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: '要求內容必須是 JSON' }, 400);
+  }
+  if (!body || typeof body !== 'object') {
+    return json({ error: '要求內容必須是 JSON 物件' }, 400);
+  }
+  const parsed = parsePostUrl(resolveSharedUrl(body));
+  if (!parsed.url) {
+    return json(
+      { error: '找不到有效的貼文連結（url 或 text 裡要有連結）' },
+      400
+    );
+  }
+
+  const key = dedupeKey(parsed.url);
+  const existing = await env.DB.prepare(
+    'SELECT * FROM items WHERE dedupe_key = ?'
+  )
+    .bind(key)
+    .first();
+  if (existing) {
+    const existingItem = rowToItem(existing);
+    // Import/re-share may carry curated fields: fill blanks, never
+    // overwrite what is already stored.
+    const provided = providedAiFields(body);
+    const columns = {};
+    if (!existingItem.title && body.title && !extractUrls(body.title).length)
+      columns.title = String(body.title);
+    if (!existingItem.notes && body.notes) columns.notes = String(body.notes);
+    if (!existingItem.author && body.author)
+      columns.author = cleanHandle(String(body.author).split(/[\s（(]/)[0]);
+    if (!existingItem.collection && CATEGORIES.includes(body.collection))
+      columns.collection = body.collection;
+    if (!existingItem.previewUrl && provided.previewUrl)
+      columns.preview_url = provided.previewUrl;
+    if (!existingItem.aiSummary && provided.aiSummary)
+      columns.ai_summary = provided.aiSummary;
+    if (!existingItem.keyPoints.length && provided.keyPoints.length)
+      columns.key_points = JSON.stringify(provided.keyPoints);
+    if (!existingItem.caption && provided.caption)
+      columns.caption = provided.caption;
+    if (Object.keys(columns).length) {
+      columns.updated_at = new Date().toISOString();
+      await updateItemColumns(env, existingItem.id, columns);
+    }
+    if (!body.skipEnrich && existingItem.fetchStatus !== 'done') {
+      scheduleEnrichment(env, existingItem.id, fetchImpl, ctx);
+    }
+    const refreshed = await loadItemRow(env, existingItem.id);
+    return json({
+      item: refreshed ? rowToItem(refreshed) : existingItem,
+      created: false,
+      duplicate: true
+    });
+  }
+
+  const now = new Date().toISOString();
+  const item = {
+    id: typeof body.id === 'string' && body.id ? body.id : crypto.randomUUID(),
+    url: parsed.url,
+    platform: parsed.platform,
+    author: cleanHandle(String(body.author || '').split(/[\s（(]/)[0]) || parsed.author,
+    type: body.type || parsed.type,
+    postId: parsed.postId,
+    title: String(
+      body.title && !extractUrls(body.title).length ? body.title : ''
+    ),
+    notes: String(body.notes || ''),
+    tags: normalizeTags(body.tags || []),
+    collection: String(body.collection || ''),
+    status: STATUSES.includes(body.status) ? body.status : '待看',
+    priority: PRIORITIES.includes(body.priority) ? body.priority : '中',
+    reviewDate: /^\d{4}-\d{2}-\d{2}$/.test(body.reviewDate || '')
+      ? body.reviewDate
+      : '',
+    ...providedAiFields(body),
+    fetchStatus: 'pending',
+    analysisStatus: providedAiFields(body).aiSummary ? 'done' : 'pending',
+    fetchError: '',
+    createdAt: body.createdAt || now,
+    updatedAt: body.updatedAt || body.createdAt || now,
+    lastReviewedAt: body.lastReviewedAt || '',
+    source: String(body.source || '')
+  };
+
+  // Shared text (e.g. from the iOS Shortcut) often carries the post
+  // caption — Threads blocks anonymous fetching, so this is the most
+  // reliable title source there. Use it when the caller gave no title.
+  const sharedText = cleanCaptionText(
+    String(body.text || '').replace(/https?:\/\/\S+/g, ' ')
+  );
+  if (sharedText && sharedText.length >= 4 && !isBoilerplateTitle(sharedText)) {
+    if (!item.notes) item.notes = truncateText(sharedText, 300);
+    if (!item.title) item.title = deriveTitle(sharedText);
+  }
+
+  await env.DB.prepare(
+    `INSERT INTO items
+        (id, url, dedupe_key, platform, author, type, post_id, title, notes,
+         tags, collection, status, priority, review_date, source,
+         created_at, updated_at, last_reviewed_at,
+         preview_url, ai_summary, key_points, transcript, caption,
+         fetch_status, analysis_status, media_type, fetch_error)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      item.id,
+      item.url,
+      key,
+      item.platform,
+      item.author,
+      item.type,
+      item.postId,
+      item.title,
+      item.notes,
+      JSON.stringify(item.tags),
+      item.collection,
+      item.status,
+      item.priority,
+      item.reviewDate,
+      item.source,
+      item.createdAt,
+      item.updatedAt,
+      item.lastReviewedAt,
+      item.previewUrl,
+      item.aiSummary,
+      JSON.stringify(item.keyPoints),
+      item.transcript,
+      item.caption,
+      item.fetchStatus,
+      item.analysisStatus,
+      item.mediaType,
+      item.fetchError
+    )
+    .run();
+
+  // Background enrichment (preview/caption/video transcript/AI summary).
+  // The save response never waits for Meta or Workers AI.
+  if (!body.skipEnrich) scheduleEnrichment(env, item.id, fetchImpl, ctx);
+
+  return json({ item: { ...item, isDemo: false }, created: true }, 201);
+}
+
+const UPDATABLE = {
+  title: ['title', (v) => String(v ?? '')],
+  notes: ['notes', (v) => String(v ?? '')],
+  tags: ['tags', (v) => JSON.stringify(normalizeTags(v || []))],
+  collection: ['collection', (v) => String(v ?? '')],
+  status: ['status', (v) => (STATUSES.includes(v) ? v : '待看')],
+  priority: ['priority', (v) => (PRIORITIES.includes(v) ? v : '中')],
+  reviewDate: [
+    'review_date',
+    (v) => (/^\d{4}-\d{2}-\d{2}$/.test(v || '') ? v : '')
+  ],
+  author: ['author', (v) => cleanHandle(String(v ?? '').split(/[\s（(]/)[0])],
+  lastReviewedAt: ['last_reviewed_at', (v) => String(v ?? '')],
+  source: ['source', (v) => String(v ?? '')],
+  previewUrl: ['preview_url', (v) => validPreviewUrl(v)],
+  aiSummary: ['ai_summary', (v) => String(v ?? '').slice(0, 4000)],
+  keyPoints: ['key_points', (v) => JSON.stringify(parseJsonArray(v).slice(0, 8))],
+  transcript: ['transcript', (v) => String(v ?? '').slice(0, 30000)],
+  caption: ['caption', (v) => String(v ?? '').slice(0, 6000)],
+  mediaType: [
+    'media_type',
+    (v) => (['video', 'image', 'text'].includes(v) ? v : '')
+  ]
+};
+
+async function updateItem(request, env, id) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: '要求內容必須是 JSON' }, 400);
+  }
+  const existing = await env.DB.prepare('SELECT * FROM items WHERE id = ?')
+    .bind(id)
+    .first();
+  if (!existing) return json({ error: '找不到這篇收藏' }, 404);
+
+  const sets = [];
+  const values = [];
+  for (const [field, [column, coerce]] of Object.entries(UPDATABLE)) {
+    if (body && Object.prototype.hasOwnProperty.call(body, field)) {
+      sets.push(`${column} = ?`);
+      values.push(coerce(body[field]));
+    }
+  }
+  // Allow correcting the URL itself (re-parse + re-dedupe).
+  if (body && body.url) {
+    const parsed = parsePostUrl(body.url);
+    if (!parsed.url) return json({ error: '連結格式不正確' }, 400);
+    const key = dedupeKey(parsed.url);
+    const clash = await env.DB.prepare(
+      'SELECT * FROM items WHERE dedupe_key = ?'
+    )
+      .bind(key)
+      .first();
+    if (clash && clash.id !== id) {
+      return json(
+        { error: '收藏庫裡已經有同一篇貼文', item: rowToItem(clash) },
+        409
+      );
+    }
+    sets.push(
+      'url = ?',
+      'dedupe_key = ?',
+      'platform = ?',
+      'type = ?',
+      'post_id = ?'
+    );
+    values.push(parsed.url, key, parsed.platform, parsed.type, parsed.postId);
+    if (
+      !Object.prototype.hasOwnProperty.call(body, 'author') &&
+      parsed.author
+    ) {
+      sets.push('author = ?');
+      values.push(parsed.author);
+    }
+  }
+  sets.push('updated_at = ?');
+  values.push(
+    body && body.updatedAt ? String(body.updatedAt) : new Date().toISOString()
+  );
+  values.push(id);
+
+  await env.DB.prepare(`UPDATE items SET ${sets.join(', ')} WHERE id = ?`)
+    .bind(...values)
+    .run();
+
+  const updated = await env.DB.prepare('SELECT * FROM items WHERE id = ?')
+    .bind(id)
+    .first();
+  return json({ item: rowToItem(updated) });
+}
+
+async function deleteItem(env, id) {
+  const existing = await env.DB.prepare('SELECT * FROM items WHERE id = ?')
+    .bind(id)
+    .first();
+  if (!existing) return json({ error: '找不到這篇收藏' }, 404);
+  await env.DB.prepare('DELETE FROM items WHERE id = ?').bind(id).run();
+  return json({ deleted: true, id });
+}
+
+
+/* ---------- upload fallback + reanalyze ---------- */
+
+async function analyzeUploadedFile(env, item, file, posterUrl) {
+  const type = String(file.type || '');
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const columns = {
+    fetch_status: 'uploaded',
+    fetch_error: '',
+    analysis_status: 'analyzing',
+    updated_at: new Date().toISOString()
+  };
+  let extraText = '';
+  let transcript = item.transcript || '';
+
+  if (type.startsWith('image/')) {
+    if (bytes.length > MAX_IMAGE_BYTES) {
+      return { error: '截圖太大了（上限 8MB），請先壓縮或裁切後再上傳', status: 413 };
+    }
+    columns.media_type = 'image';
+    const dataUrl = `data:${type};base64,${bytesToBase64(bytes)}`;
+    if (dataUrl.length <= MAX_PREVIEW_DATA_URL) columns.preview_url = dataUrl;
+    if (!env.AI) {
+      columns.analysis_status = 'failed';
+      columns.fetch_error = '後端尚未啟用 Workers AI，截圖已保存但無法分析文字';
+      await updateItemColumns(env, item.id, columns);
+      return { item: rowToItem(await loadItemRow(env, item.id)) };
+    }
+    try {
+      const response = await env.AI.run(VISION_MODEL, {
+        messages: [
+          {
+            role: 'user',
+            content:
+              '這是一張社群貼文截圖。請用繁體中文擷取畫面中所有重要文字，' +
+              '並描述圖片內容、店名、地點、價格、步驟等關鍵資訊。不要捏造看不到的內容。'
+          }
+        ],
+        image: dataUrl,
+        max_tokens: 900
+      });
+      extraText = String(
+        (response && (response.response || response.text)) || ''
+      ).trim();
+    } catch {
+      extraText = '';
+    }
+    if (!extraText) {
+      columns.analysis_status = 'failed';
+      columns.fetch_error = 'AI 看圖分析失敗（可能是免費額度用完或模型忙碌），截圖已保存，可稍後重新分析';
+      await updateItemColumns(env, item.id, columns);
+      return { item: rowToItem(await loadItemRow(env, item.id)) };
+    }
+    columns.caption = extraText.slice(0, 6000);
+  } else if (type.startsWith('video/') || type.startsWith('audio/')) {
+    if (bytes.length > MAX_VIDEO_BYTES) {
+      return {
+        error: '影片／音訊太大了（上限 25MB）。請先裁短，或用螢幕錄影只錄重點片段再上傳',
+        status: 413
+      };
+    }
+    columns.media_type = 'video';
+    if (posterUrl) columns.preview_url = validPreviewUrl(posterUrl);
+    transcript = (await transcribeBytes(env, bytes)).slice(0, 30000);
+    if (!transcript) {
+      columns.analysis_status = 'failed';
+      columns.fetch_error = env.AI
+        ? '語音轉文字失敗（可能是免費額度用完、影片沒有聲音或格式不支援）'
+        : '後端尚未啟用 Workers AI，無法轉錄影片';
+      await updateItemColumns(env, item.id, columns);
+      return { item: rowToItem(await loadItemRow(env, item.id)) };
+    }
+    columns.transcript = transcript;
+  } else {
+    return { error: '只支援截圖（圖片）或影片／音訊檔案', status: 400 };
+  }
+
+  const analysis = await analyzeText(env, {
+    title: item.title,
+    author: item.author,
+    caption: columns.caption || item.caption,
+    transcript,
+    extraText: item.notes
+  });
+  columns.ai_summary = analysis.summary;
+  columns.key_points = JSON.stringify(analysis.keyPoints);
+  columns.analysis_status = analysis.summary
+    ? analysis.ai
+      ? 'done'
+      : 'partial'
+    : 'failed';
+  if (!item.title && analysis.title) columns.title = analysis.title;
+  if (!item.collection && analysis.category) columns.collection = analysis.category;
+  columns.updated_at = new Date().toISOString();
+  await updateItemColumns(env, item.id, columns);
+  return { item: rowToItem(await loadItemRow(env, item.id)) };
+}
+
+async function uploadToItem(request, env, id) {
+  const row = await loadItemRow(env, id);
+  if (!row) return json({ error: '找不到這篇收藏' }, 404);
+  let form;
+  try {
+    form = await request.formData();
+  } catch {
+    return json({ error: '上傳格式必須是 multipart/form-data' }, 400);
+  }
+  const file = form.get('file');
+  if (!file || typeof file.arrayBuffer !== 'function') {
+    return json({ error: '請附上截圖或影片檔案（欄位名 file）' }, 400);
+  }
+  const result = await analyzeUploadedFile(
+    env,
+    rowToItem(row),
+    file,
+    String(form.get('posterUrl') || '')
+  );
+  if (result.error) return json({ error: result.error }, result.status || 400);
+  return json({ item: result.item });
+}
+
+async function uploadNewItem(request, env, fetchImpl, ctx) {
+  let form;
+  try {
+    form = await request.formData();
+  } catch {
+    return json({ error: '上傳格式必須是 multipart/form-data' }, 400);
+  }
+  const file = form.get('file');
+  if (!file || typeof file.arrayBuffer !== 'function') {
+    return json({ error: '請附上截圖或影片檔案（欄位名 file）' }, 400);
+  }
+  const rawUrl = String(form.get('url') || '');
+  let item = null;
+  if (rawUrl) {
+    const parsed = parsePostUrl(rawUrl);
+    if (!parsed.url) return json({ error: '連結格式不正確' }, 400);
+    const existing = await env.DB.prepare(
+      'SELECT * FROM items WHERE dedupe_key = ?'
+    )
+      .bind(dedupeKey(parsed.url))
+      .first();
+    if (existing) {
+      item = rowToItem(existing);
+    } else {
+      const created = await createItem(
+        new Request(request.url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            url: parsed.url,
+            title: String(form.get('title') || ''),
+            collection: CATEGORIES.includes(form.get('collection'))
+              ? form.get('collection')
+              : '',
+            source: 'upload',
+            skipEnrich: true
+          })
+        }),
+        env,
+        fetchImpl,
+        ctx
+      );
+      const data = await created.json();
+      if (!created.ok) return json(data, created.status);
+      item = data.item;
+    }
+  } else {
+    const id = crypto.randomUUID();
+    const url = `https://saved-post-vault.local/upload/${id}`;
+    const now = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO items
+        (id, url, dedupe_key, platform, author, type, post_id, title, notes,
+         tags, collection, status, priority, review_date, source,
+         created_at, updated_at, last_reviewed_at,
+         preview_url, ai_summary, key_points, transcript, caption,
+         fetch_status, analysis_status, media_type, fetch_error)
+       VALUES (?, ?, ?, 'other', '', '上傳', '', ?, '', '[]', ?, '待看', '中', '', 'upload', ?, ?, '', '', '', '[]', '', '', 'uploaded', 'pending', '', '')`
+    )
+      .bind(
+        id,
+        url,
+        `url:${url}`,
+        String(form.get('title') || ''),
+        CATEGORIES.includes(form.get('collection')) ? form.get('collection') : '',
+        now,
+        now
+      )
+      .run();
+    item = rowToItem(await loadItemRow(env, id));
+  }
+  const result = await analyzeUploadedFile(
+    env,
+    item,
+    file,
+    String(form.get('posterUrl') || '')
+  );
+  if (result.error) return json({ error: result.error, item }, result.status || 400);
+  return json({ item: result.item }, 201);
+}
+
+async function reanalyzeItem(request, env, id, fetchImpl) {
+  const row = await loadItemRow(env, id);
+  if (!row) return json({ error: '找不到這篇收藏' }, 404);
+  let preserveSummary = false;
+  try {
+    const body = await request.json();
+    preserveSummary = Boolean(body && body.preserveSummary);
+  } catch {
+    /* empty body is fine */
+  }
+  const item = await enrichAndAnalyzeItem(env, id, fetchImpl, {
+    force: !preserveSummary
+  });
+  return json({ item });
+}
+
+export async function handleRequest(request, env, fetchImpl = fetch, ctx = null) {
+  const url = new URL(request.url);
+  const path = url.pathname.replace(/\/+$/, '') || '/';
+
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+  if (path === '/health' && request.method === 'GET') {
+    return json({ ok: true, service: 'saved-post-vault', version: 2, ai: Boolean(env.AI) });
+  }
+  if (!env.DB) {
+    return json(
+      { error: '後端尚未綁定 D1 資料庫（DB），請檢查 wrangler 設定' },
+      500
+    );
+  }
+  if (!env.API_TOKEN) {
+    return json(
+      { error: '後端尚未設定 API_TOKEN secret，請先設定後再使用' },
+      500
+    );
+  }
+  await ensureSchema(env);
+  if (!isAuthorized(request, env)) {
+    return json(
+      { error: '未授權：需要正確的 Authorization: Bearer <token>' },
+      401
+    );
+  }
+
+  if (path === '/media/resolve' && request.method === 'POST') {
+    return resolveMedia(request, env, fetchImpl);
+  }
+  if (path === '/items' && request.method === 'GET') return listItems(env);
+  if (path === '/items' && request.method === 'POST')
+    return createItem(request, env, fetchImpl, ctx);
+  if (path === '/upload' && request.method === 'POST')
+    return uploadNewItem(request, env, fetchImpl, ctx);
+
+  const actionMatch = path.match(/^\/items\/(.+)\/(reanalyze|upload)$/);
+  if (actionMatch && request.method === 'POST') {
+    const id = decodeURIComponent(actionMatch[1]);
+    if (actionMatch[2] === 'reanalyze')
+      return reanalyzeItem(request, env, id, fetchImpl);
+    return uploadToItem(request, env, id);
+  }
+  const itemMatch = path.match(/^\/items\/(.+)$/);
+  if (itemMatch) {
+    const id = decodeURIComponent(itemMatch[1]);
+    if (request.method === 'PUT' || request.method === 'PATCH') {
+      return updateItem(request, env, id);
+    }
+    if (request.method === 'DELETE') return deleteItem(env, id);
+  }
+  return json({ error: '找不到這個路徑' }, 404);
+}
+
+export default {
+  fetch(request, env, ctx) {
+    return handleRequest(request, env, fetch, ctx);
+  }
+};
