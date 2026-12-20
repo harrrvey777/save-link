@@ -24,8 +24,11 @@
 
 - **分享即收藏**：iOS 捷徑（分享選單）、Android/桌面 Chrome PWA share_target、Bookmarklet、
   網址參數 `?url=&text=&title=&autosave=1`；分享文字裡夾帶的連結會自動抽出。
-- **新增**：單篇或一次貼上多個連結／整段分享文字；自動辨識平台（Instagram / Threads / 其他）、
+- **自動辨識**：分享進來的貼文自動辨識平台（Instagram / Threads / 其他）、
   作者帳號、貼文/Reel 類型與 ID；移除追蹤參數（`igsh`、`utm_*` 等）並**去重複**。
+  介面沒有貼連結新增入口，收藏一律走分享（捷徑／share_target／Bookmarklet）。
+- **顯示設定**：照片格／混合／文字列表三種呈現方式，格子大小小／中／大三段
+  （預設混合＋小，手機 3 欄），設定存在 localStorage。
 - **整理欄位**：標題、為什麼收藏／筆記、標籤、分類（收藏夾）、狀態（待看／研究中／已整理／封存）、
   優先級、回顧／提醒日期、建立／更新／上次回顧日期、來源。
 - **搜尋與篩選**：關鍵字搜尋標題／作者／筆記／標籤／分類；依平台／狀態／標籤／分類篩選；
@@ -259,9 +262,8 @@ iOS Safari 不支援此功能，所以 iPhone 請用上面的捷徑。
 
 ### 其他入口
 
-- **複製連結貼上**：上方「新增收藏」可一次貼多個連結或整段分享文字。
 - **Bookmarklet**：網站「快速收藏與說明」區有現成程式碼，存成書籤後在貼文頁點一下即收藏。
-- **網址參數**：`?url=`、`?text=`、`?title=` 預填表單；加 `&autosave=1` 直接存入。
+- **網址參數**：`?url=`、`?text=`、`?title=` 分享參數會直接存入收藏庫。
 
 ## 隱私與資料模型
 
@@ -270,7 +272,7 @@ iOS Safari 不支援此功能，所以 iPhone 請用上面的捷徑。
   請定期在「備份」匯出 JSON。
 - 後端模式：資料存在**你自己** Cloudflare 帳號的 D1 資料庫，所有讀寫都要你的 Token；
   本專案作者無法存取。前端設定（網址 + Token）只存在各裝置的 localStorage。
-- 本工具不登入、不爬取 Instagram / Threads，只處理你主動分享／貼上的連結。
+- 本工具不登入、不爬取 Instagram / Threads，只處理你主動分享的連結。
 
 每篇收藏的欄位：`url`、`platform`、`author`、`type`、`postId`、`title`、`notes`、
 `tags`、`collection`、`status`、`priority`、`reviewDate`、時間欄位、`source`，

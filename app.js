@@ -10,14 +10,34 @@
   var STORAGE_KEY = 'saved-post-vault:v1';
   var THEME_KEY = 'saved-post-vault:theme';
   var BACKEND_KEY = 'saved-post-vault:backend';
+  var DISPLAY_KEY = 'saved-post-vault:display';
   var DEFAULT_BACKEND = 'https://saved-post-vault.harrrvey777.workers.dev';
 
   var state = {
     items: loadItems(),
     reviewPickId: null,
     activeCategory: 'all',
-    detailId: null
+    detailId: null,
+    display: loadDisplaySettings()
   };
+
+  function loadDisplaySettings() {
+    try {
+      return Core.normalizeDisplaySettings(
+        JSON.parse(localStorage.getItem(DISPLAY_KEY) || 'null')
+      );
+    } catch (e) {
+      return Core.normalizeDisplaySettings(null);
+    }
+  }
+
+  function saveDisplaySettings() {
+    try {
+      localStorage.setItem(DISPLAY_KEY, JSON.stringify(state.display));
+    } catch (e) {
+      /* display preference is optional */
+    }
+  }
 
   function $(id) {
     return document.getElementById(id);
@@ -159,7 +179,6 @@
       }).join('') +
       '<option value="__uncategorized">未分類</option>';
     collectionSelect.value = current;
-    renderCategoryChips();
     renderCategoryFilterChips();
   }
 
@@ -200,37 +219,6 @@
           state.activeCategory = btn.getAttribute('data-filter-category');
           $('filterCollection').value = state.activeCategory;
           renderList();
-        });
-      }
-    );
-  }
-
-  function renderCategoryChips() {
-    var wrap = $('categoryChips');
-    if (!wrap) return;
-    var current = $('addCollection').value;
-    var names = [''].concat(Core.CATEGORIES);
-    wrap.innerHTML = names
-      .map(function (name) {
-        var active = name === current;
-        return (
-          '<button type="button" class="category-chip' +
-          (active ? ' active' : '') +
-          '" data-category="' +
-          escapeHtml(name) +
-          '" aria-pressed="' +
-          (active ? 'true' : 'false') +
-          '">' +
-          escapeHtml(name || '自動分類') +
-          '</button>'
-        );
-      })
-      .join('');
-    Array.from(wrap.querySelectorAll('[data-category]')).forEach(
-      function (btn) {
-        btn.addEventListener('click', function () {
-          $('addCollection').value = btn.getAttribute('data-category');
-          renderCategoryChips();
         });
       }
     );
@@ -317,27 +305,8 @@
     return '<span class="badge' + warn + '">' + escapeHtml(label) + '</span>';
   }
 
-  function itemCardHtml(item) {
-    var summary = Core.cardText(item, item.previewUrl ? 140 : 240);
-    var preview = item.previewUrl
-      ? '<img class="card-preview" src="' +
-        escapeHtml(item.previewUrl) +
-        '" alt="" loading="lazy" referrerpolicy="no-referrer" ' +
-        'onerror="this.remove()" />'
-      : summary
-        ? ''
-        : '<div class="card-preview card-preview-empty" aria-hidden="true"><span>' +
-          escapeHtml(Core.PLATFORMS[item.platform] || '收藏') +
-          '</span></div>';
+  function cardBadgesHtml(item) {
     return (
-      '<article class="item-card' + (item.previewUrl ? '' : ' item-card-text') + '">' +
-      '<button type="button" class="card-main" data-action="detail" data-id="' +
-      escapeHtml(item.id) +
-      '" aria-label="查看詳情：' +
-      escapeHtml(displayTitle(item)) +
-      '">' +
-      preview +
-      '<span class="card-body">' +
       '<span class="card-badges">' +
       (item.collection
         ? '<span class="badge badge-category">' + escapeHtml(item.collection) + '</span>'
@@ -345,18 +314,108 @@
       (item.mediaType === 'video' ? '<span class="badge">影片</span>' : '') +
       fetchStatusLabel(item) +
       (item.isDemo ? '<span class="badge">示範</span>' : '') +
-      '</span>' +
-      '<span class="item-title">' +
+      '</span>'
+    );
+  }
+
+  function cardPreviewHtml(item, summary) {
+    if (item.previewUrl) {
+      return (
+        '<img class="card-preview" src="' +
+        escapeHtml(item.previewUrl) +
+        '" alt="" loading="lazy" referrerpolicy="no-referrer" ' +
+        'onerror="this.remove()" />'
+      );
+    }
+    if (summary) return '';
+    return (
+      '<div class="card-preview card-preview-empty" aria-hidden="true"><span>' +
+      escapeHtml(Core.PLATFORMS[item.platform] || '收藏') +
+      '</span></div>'
+    );
+  }
+
+  /**
+   * Card markup per display mode:
+   * - photo: preview image first, minimal text underneath
+   * - mixed: image (when present) plus title/author/summary text
+   * - list: horizontal row, small thumbnail beside dense text
+   * Items without a preview fall back to text in every mode.
+   */
+  function itemCardHtml(item, modeOverride) {
+    var mode = modeOverride || state.display.mode;
+    var summary = Core.cardText(
+      item,
+      mode === 'list' ? 180 : item.previewUrl ? 140 : 240
+    );
+    var open =
+      '<article class="item-card item-card-' + mode +
+      (item.previewUrl ? '' : ' item-card-text') + '">' +
+      '<button type="button" class="card-main" data-action="detail" data-id="' +
+      escapeHtml(item.id) +
+      '" aria-label="查看詳情：' +
       escapeHtml(displayTitle(item)) +
-      '</span>' +
-      (item.author
-        ? '<span class="item-author">@' + escapeHtml(item.author) + '</span>'
-        : '') +
+      '">';
+    var title =
+      '<span class="item-title">' + escapeHtml(displayTitle(item)) + '</span>';
+    var author = item.author
+      ? '<span class="item-author">@' + escapeHtml(item.author) + '</span>'
+      : '';
+
+    if (mode === 'list') {
+      var thumb = item.previewUrl
+        ? '<img class="card-thumb" src="' +
+          escapeHtml(item.previewUrl) +
+          '" alt="" loading="lazy" referrerpolicy="no-referrer" ' +
+          'onerror="this.remove()" />'
+        : '<span class="card-thumb card-thumb-empty" aria-hidden="true">' +
+          escapeHtml(
+            (Core.PLATFORMS[item.platform] || '收藏').slice(0, 1)
+          ) +
+          '</span>';
+      return (
+        open +
+        thumb +
+        '<span class="card-body">' +
+        title +
+        (summary
+          ? '<span class="item-notes">' + escapeHtml(summary) + '</span>'
+          : '') +
+        '<span class="card-meta">' +
+        author +
+        cardBadgesHtml(item) +
+        '</span>' +
+        '</span></button></article>'
+      );
+    }
+
+    if (mode === 'photo') {
+      return (
+        open +
+        cardPreviewHtml(item, summary) +
+        '<span class="card-body">' +
+        title +
+        author +
+        (!item.previewUrl && summary
+          ? '<span class="item-notes">' + escapeHtml(summary) + '</span>'
+          : '') +
+        cardBadgesHtml(item) +
+        '</span></button></article>'
+      );
+    }
+
+    // mixed (default)
+    return (
+      open +
+      cardPreviewHtml(item, summary) +
+      '<span class="card-body">' +
+      cardBadgesHtml(item) +
+      title +
+      author +
       (summary
         ? '<span class="item-notes">' + escapeHtml(summary) + '</span>'
         : '') +
-      '</span></button>' +
-      '</article>'
+      '</span></button></article>'
     );
   }
 
@@ -377,6 +436,32 @@
     );
   }
 
+  function renderDisplaySettings() {
+    Array.from(
+      document.querySelectorAll('[data-display-mode]')
+    ).forEach(function (btn) {
+      var active = btn.getAttribute('data-display-mode') === state.display.mode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    Array.from(
+      document.querySelectorAll('[data-display-size]')
+    ).forEach(function (btn) {
+      var active = btn.getAttribute('data-display-size') === state.display.size;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+  }
+
+  function setDisplaySetting(patch) {
+    state.display = Core.normalizeDisplaySettings(
+      Object.assign({}, state.display, patch)
+    );
+    saveDisplaySettings();
+    renderDisplaySettings();
+    renderList();
+  }
+
   function renderList() {
     var filtered = currentFilteredItems();
     $('resultCount').textContent = state.items.length
@@ -390,7 +475,7 @@
       empty.hidden = false;
       $('emptyTitle').textContent = '收藏庫還是空的';
       $('emptyText').textContent =
-        '把 IG / Threads 貼文連結貼到上方，之後就能用標籤、分類和搜尋快速找到。';
+        '在 IG / Threads 按分享，選「收藏」捷徑，貼文就會自動存進來，之後用分類和搜尋快速找到。';
       $('loadDemoBtn').hidden = false;
     } else if (filtered.length === 0) {
       empty.hidden = false;
@@ -401,7 +486,14 @@
       empty.hidden = true;
     }
 
-    $('itemList').innerHTML = filtered.map(itemCardHtml).join('');
+    var list = $('itemList');
+    list.className =
+      'item-list view-' + state.display.mode + ' size-' + state.display.size;
+    list.innerHTML = filtered
+      .map(function (item) {
+        return itemCardHtml(item);
+      })
+      .join('');
     renderCategoryFilterChips();
     renderStats();
     $('removeDemoBtn').hidden = !state.items.some(function (i) {
@@ -420,7 +512,7 @@
         : '<p class="hint">先加入幾篇收藏，這裡就能每天抽一篇回顧。</p>';
       return;
     }
-    container.innerHTML = itemCardHtml(item);
+    container.innerHTML = itemCardHtml(item, 'mixed');
   }
 
   function renderAll() {
@@ -793,45 +885,17 @@
     });
   }
 
+  // Detail-page fallback only: upload a screenshot/video for an existing
+  // item the backend could not fetch. New items arrive via share.
   function uploadFile(file, item) {
+    if (!item) return Promise.resolve();
     var settings = loadBackendSettings();
-    var feedbackId = item ? 'detailFeedback' : 'addFeedback';
+    var feedbackId = 'detailFeedback';
     if (file.size > 25 * 1024 * 1024) {
       setFeedback(feedbackId, '檔案太大了（上限 25MB），請先裁短影片。', true);
       return Promise.resolve();
     }
     if (!backendConfigured(settings)) {
-      if (file.type.startsWith('image/') && !item) {
-        // Local-only fallback: keep the screenshot as a preview card.
-        return compressImage(file).then(function (compressed) {
-          return new Promise(function (resolve) {
-            var reader = new FileReader();
-            reader.onload = function () {
-              var now = new Date().toISOString();
-              state.items.unshift({
-                id: newId(),
-                url: 'https://saved-post-vault.local/upload/' + Date.now(),
-                platform: 'other', author: '', type: '上傳', postId: '',
-                title: '上傳截圖（未分析）', notes: '', tags: [],
-                collection: $('addCollection').value || '',
-                status: '待看', priority: '中', reviewDate: '',
-                createdAt: now, updatedAt: now, lastReviewedAt: '',
-                source: 'upload', previewUrl: String(reader.result || ''),
-                aiSummary: '', keyPoints: [], transcript: '', caption: '',
-                fetchStatus: 'uploaded', analysisStatus: 'failed',
-                mediaType: 'image',
-                fetchError: '未設定後端，無法 AI 分析截圖',
-                isDemo: false
-              });
-              saveItems();
-              renderAll();
-              setFeedback('addFeedback', '截圖已存入本機；設定後端後可 AI 分析。', false);
-              resolve();
-            };
-            reader.readAsDataURL(compressed);
-          });
-        });
-      }
       setFeedback(feedbackId, '上傳分析需要先設定後端（頁面底部「跨裝置同步」）。', true);
       guideToBackendSettings();
       return Promise.resolve();
@@ -842,21 +906,13 @@
         var form = new FormData();
         form.set('file', parts[0]);
         if (parts[1]) form.set('posterUrl', parts[1]);
-        if (item) {
-          return pushItemUpdate(item).then(function () {
-            return apiUpload(
-              settings,
-              '/items/' + encodeURIComponent(item.id) + '/upload',
-              form
-            );
-          });
-        }
-        var urls = Core.extractUrls($('addUrls').value);
-        if (urls.length) form.set('url', urls[0]);
-        if ($('addCollection').value) form.set('collection', $('addCollection').value);
-        if ($('addTitleInput').value.trim())
-          form.set('title', $('addTitleInput').value.trim());
-        return apiUpload(settings, '/upload', form);
+        return pushItemUpdate(item).then(function () {
+          return apiUpload(
+            settings,
+            '/items/' + encodeURIComponent(item.id) + '/upload',
+            form
+          );
+        });
       })
       .then(function (data) {
         var merged = mergeRemoteItem(data.item);
@@ -868,95 +924,6 @@
       .catch(function (err) {
         setFeedback(feedbackId, '上傳分析失敗：' + err.message, true);
       });
-  }
-
-  /* ---------- add ---------- */
-
-  function onAddSubmit(event) {
-    event.preventDefault();
-    var existingKeys = state.items.map(function (i) {
-      return Core.dedupeKey(i.url);
-    });
-    var result = Core.collectNewPosts($('addUrls').value, existingKeys);
-
-    if (result.found === 0) {
-      setFeedback(
-        'addFeedback',
-        '找不到連結，請貼上完整的貼文網址（https://...）。',
-        true
-      );
-      return;
-    }
-    if (result.added.length === 0) {
-      setFeedback(
-        'addFeedback',
-        '這些連結都已經在收藏庫裡了（重複 ' +
-          result.duplicates.length +
-          ' 篇），沒有新增。',
-        true
-      );
-      return;
-    }
-
-    var now = new Date().toISOString();
-    var single = result.added.length === 1;
-    var shared = {
-      tags: Core.normalizeTags($('addTags').value),
-      collection: $('addCollection').value.trim(),
-      status: $('addStatus').value,
-      priority: $('addPriority').value,
-      reviewDate: $('addReviewDate').value || ''
-    };
-    var addedItems = [];
-    result.added.forEach(function (parsed) {
-      var newItem = {
-        id: newId(),
-        url: parsed.url,
-        platform: parsed.platform,
-        author: parsed.author,
-        type: parsed.type,
-        postId: parsed.postId,
-        title: single ? $('addTitleInput').value.trim() : '',
-        notes: single ? $('addNotes').value.trim() : '',
-        tags: shared.tags.slice(),
-        collection: shared.collection,
-        status: shared.status,
-        priority: shared.priority,
-        reviewDate: shared.reviewDate,
-        createdAt: now,
-        updatedAt: now,
-        lastReviewedAt: '',
-        previewUrl: '',
-        aiSummary: '',
-        keyPoints: [],
-        transcript: '',
-        caption: '',
-        fetchStatus: 'pending',
-        analysisStatus: 'pending',
-        mediaType: '',
-        fetchError: '',
-        isDemo: false
-      };
-      addedItems.push(newItem);
-      state.items.unshift(newItem);
-    });
-    saveItems();
-    renderAll();
-
-    var message =
-      '已新增 ' +
-      result.added.length +
-      ' 篇' +
-      (shared.collection ? '到「' + shared.collection + '」分類' : '（未分類）');
-    if (result.duplicates.length) {
-      message += '，略過重複 ' + result.duplicates.length + ' 篇';
-    }
-    message += '。';
-    setFeedback('addFeedback', message, false);
-    enrichInBackground(addedItems);
-    $('addUrls').value = '';
-    $('addTitleInput').value = '';
-    $('addNotes').value = '';
   }
 
   /* ---------- edit ---------- */
@@ -1822,7 +1789,8 @@
       window.history.replaceState(null, '', window.location.pathname);
     }
 
-    if (share.autosave) {
+    // Share-only capture: shared params always save directly.
+    {
       var result = Core.addSharedPost(state.items, share, { id: newId() });
       if (result.status === 'invalid') {
         showShareBanner(
@@ -1874,16 +1842,6 @@
       return;
     }
 
-    // No autosave flag: pre-fill the add form for confirmation/tagging.
-    $('addUrls').value = share.url || share.text;
-    if (share.title) $('addTitleInput').value = share.title;
-    if (share.notes) $('addNotes').value = share.notes;
-    setFeedback(
-      'addFeedback',
-      '已從分享連結預填，確認後按「收藏」。',
-      false
-    );
-    $('addUrls').focus();
   }
 
   function bookmarkletSource() {
@@ -1900,9 +1858,6 @@
   /* ---------- init ---------- */
 
   function init() {
-    fillSelect($('addStatus'), Core.STATUSES, null);
-    fillSelect($('addPriority'), Core.PRIORITIES, null);
-    $('addPriority').value = '中';
     fillSelect($('editStatus'), Core.STATUSES, null);
     fillSelect($('editPriority'), Core.PRIORITIES, null);
 
@@ -1918,13 +1873,21 @@
       applyTheme(next);
     });
 
-    $('addForm').addEventListener('submit', onAddSubmit);
-    $('addCollection').addEventListener('change', renderCategoryChips);
-    $('uploadInput').addEventListener('change', function (event) {
-      var file = event.target.files && event.target.files[0];
-      if (file) uploadFile(file, null);
-      event.target.value = '';
-    });
+    Array.from(document.querySelectorAll('[data-display-mode]')).forEach(
+      function (btn) {
+        btn.addEventListener('click', function () {
+          setDisplaySetting({ mode: btn.getAttribute('data-display-mode') });
+        });
+      }
+    );
+    Array.from(document.querySelectorAll('[data-display-size]')).forEach(
+      function (btn) {
+        btn.addEventListener('click', function () {
+          setDisplaySetting({ size: btn.getAttribute('data-display-size') });
+        });
+      }
+    );
+    renderDisplaySettings();
     $('detailCloseBtn').addEventListener('click', function () {
       $('detailDialog').close();
     });

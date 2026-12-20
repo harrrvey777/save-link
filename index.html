@@ -44,99 +44,6 @@
         hidden
       ></div>
 
-      <!-- Quick add -->
-      <section aria-labelledby="addTitle" class="quick-add">
-        <h2 id="addTitle" class="visually-hidden">新增收藏</h2>
-        <form id="addForm" class="add-card">
-          <label class="visually-hidden" for="addUrls"
-            >貼文連結（可一次貼多個，或整段分享文字）</label
-          >
-          <textarea
-            id="addUrls"
-            rows="2"
-            required
-            placeholder="貼上 IG / Threads 連結，可一次貼多個…"
-          ></textarea>
-          <div class="add-actions">
-            <span
-              id="addFeedback"
-              class="feedback"
-              role="status"
-              aria-live="polite"
-            ></span>
-            <button class="btn btn-primary" type="submit">收藏</button>
-          </div>
-          <details class="disclosure add-details">
-            <summary>詳細選項</summary>
-            <div class="category-row">
-              <label class="category-label" for="addCollection">分類</label>
-              <select id="addCollection" aria-label="分類（留空由 AI 自動分類）">
-                <option value="">自動分類</option>
-                <option value="釜山">釜山</option>
-                <option value="心理">心理</option>
-                <option value="美食">美食</option>
-                <option value="料理">料理</option>
-                <option value="程式">程式</option>
-              </select>
-            </div>
-            <div
-              id="categoryChips"
-              class="category-chips"
-              aria-label="快速選擇分類"
-            ></div>
-            <div class="field-grid">
-              <label class="field">
-                <span>標題（只新增一篇時適用）</span>
-                <input
-                  id="addTitleInput"
-                  type="text"
-                  placeholder="例：深蹲姿勢教學"
-                />
-              </label>
-              <label class="field">
-                <span>為什麼收藏／筆記（只新增一篇時適用）</span>
-                <input
-                  id="addNotes"
-                  type="text"
-                  placeholder="例：下週訓練前看完整理重點"
-                />
-              </label>
-              <label class="field">
-                <span>標籤（逗號或空白分隔，套用到本次全部）</span>
-                <input id="addTags" type="text" placeholder="健身, 教學" />
-              </label>
-              <label class="field">
-                <span>狀態</span>
-                <select id="addStatus"></select>
-              </label>
-              <label class="field">
-                <span>優先級</span>
-                <select id="addPriority"></select>
-              </label>
-              <label class="field">
-                <span>回顧／提醒日期</span>
-                <input id="addReviewDate" type="date" />
-              </label>
-            </div>
-            <div class="action-row">
-              <label class="btn btn-ghost file-btn" title="受眾限制抓不到時，上傳截圖或影片讓 AI 分析">
-                上傳截圖／影片
-                <input
-                  id="uploadInput"
-                  type="file"
-                  accept="image/*,video/*,audio/*"
-                  hidden
-                />
-              </label>
-            </div>
-            <p class="hint upload-hint">
-              受眾限制、後端抓不到的貼文，可上傳截圖（自動壓縮）或 25MB
-              以內的影片／音訊，AI 會擷取文字或轉錄後摘要分類。需先設定後端。
-            </p>
-          </details>
-        </form>
-      </section>
-
       <details class="disclosure secondary-tools">
         <summary>回顧工具</summary>
       <!-- Due reminders (only shown when something is due) -->
@@ -191,6 +98,37 @@
           role="group"
           aria-label="依分類篩選"
         ></div>
+        <details class="disclosure display-details">
+          <summary>顯示設定</summary>
+          <div class="display-settings">
+            <div class="display-row">
+              <span class="display-label" id="displayModeLabel">呈現方式</span>
+              <div
+                class="segmented"
+                role="group"
+                aria-labelledby="displayModeLabel"
+                id="displayModeGroup"
+              >
+                <button type="button" data-display-mode="photo">照片格</button>
+                <button type="button" data-display-mode="mixed">混合</button>
+                <button type="button" data-display-mode="list">文字列表</button>
+              </div>
+            </div>
+            <div class="display-row">
+              <span class="display-label" id="displaySizeLabel">格子大小</span>
+              <div
+                class="segmented"
+                role="group"
+                aria-labelledby="displaySizeLabel"
+                id="displaySizeGroup"
+              >
+                <button type="button" data-display-size="small">小</button>
+                <button type="button" data-display-size="medium">中</button>
+                <button type="button" data-display-size="large">大</button>
+              </div>
+            </div>
+          </div>
+        </details>
         <details class="disclosure filter-details">
           <summary>篩選與排序</summary>
           <h3 id="dashboardTitle" class="visually-hidden">依狀態篩選</h3>
@@ -241,8 +179,8 @@
           <p class="empty-mark" aria-hidden="true">§</p>
           <h3 id="emptyTitle">收藏庫還是空的</h3>
           <p id="emptyText">
-            把 IG / Threads
-            貼文連結貼到上方，之後就能用標籤、分類和搜尋快速找到。
+            在 IG / Threads 按分享，選「收藏」捷徑，貼文就會自動存進來，
+            之後用分類和搜尋快速找到。
           </p>
           <button id="loadDemoBtn" class="btn btn-ghost" type="button">
             載入示範資料試用
@@ -440,8 +378,7 @@
               </li>
             </ol>
             <p class="hint">
-              此模式資料只存在這支 iPhone 的瀏覽器。想先填標籤再存，把網址裡的
-              <code>autosave=1&amp;</code> 拿掉，就會改成預填表單等你確認。
+              此模式資料只存在這支 iPhone 的瀏覽器。
             </p>
 
             <h3>方法二：iPhone 背景收藏＋跨裝置同步（選用後端）</h3>
@@ -486,14 +423,7 @@
               分享過來會自動存入，同樣會顯示「已收藏／已存在」。
             </p>
 
-            <h3>方法四：複製連結貼上（批量整理）</h3>
-            <p>
-              在 IG / Threads 貼文按「分享 →
-              複製連結」，回來貼到上方輸入框。一次貼很多個也可以，系統會自動辨識平台、作者、去重複（追蹤參數如
-              <code>igsh</code>、<code>utm_*</code> 會被移除）。
-            </p>
-
-            <h3>方法五：Bookmarklet（電腦瀏覽器）</h3>
+            <h3>方法四：Bookmarklet（電腦瀏覽器）</h3>
             <p>
               把下面這段存成瀏覽器書籤，在貼文頁面點它，就會開啟本工具並自動收藏該頁（請先把
               <code>YOUR-SITE-URL</code> 換成你部署後的網址）：
@@ -503,17 +433,15 @@
               複製 Bookmarklet
             </button>
             <p class="hint">
-              網址參數：<code>?url=貼文連結</code>、<code>?text=分享文字</code>、<code
-                >?title=標題</code
-              >
-              會預填表單；加上 <code>&amp;autosave=1</code> 則直接存入。
+              分享參數 <code>?url=</code>、<code>?text=</code>、<code>?title=</code>
+              會直接存入收藏庫。
             </p>
 
             <h3>為什麼不能自動同步 IG / Threads 的「已收藏」？</h3>
             <p>
               Instagram 與 Threads 沒有提供讓一般使用者讀取自己收藏清單的官方
               API，未登入也讀不到私人收藏；用非官方方式登入抓取有違反平台條款與帳號被鎖的風險。所以
-              v1 採「連結管理」：你貼連結、工具負責整理、提醒與搜尋。未來若官方
+              v1 採「連結管理」：你分享貼文、工具負責整理、提醒與搜尋。未來若官方
               API 開放，路線圖見 README。
             </p>
 
