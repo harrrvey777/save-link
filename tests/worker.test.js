@@ -12,15 +12,17 @@ const COLUMNS = [
   'title', 'notes', 'tags', 'collection', 'status', 'priority',
   'review_date', 'source', 'created_at', 'updated_at', 'last_reviewed_at',
   'preview_url', 'ai_summary', 'key_points', 'transcript', 'caption',
-  'fetch_status', 'analysis_status', 'media_type', 'fetch_error'
+  'fetch_status', 'analysis_status', 'media_type', 'fetch_error', 'media_urls'
 ];
 
 function fakeD1() {
   const rows = [];
   const pairing = { row: null };
+  const categories = [];
   return {
     rows,
     pairing,
+    categories,
     prepare(sql) {
       let params = [];
       const stmt = {
@@ -41,6 +43,16 @@ function fakeD1() {
           return null;
         },
         async all() {
+          if (sql.includes('FROM custom_categories')) {
+            return { results: categories.map((name) => ({ name })) };
+          }
+          if (sql.includes('WHERE collection = ?')) {
+            return {
+              results: rows
+                .filter((r) => r.collection === params[0])
+                .map((r) => ({ id: r.id }))
+            };
+          }
           const sorted = rows
             .slice()
             .sort((a, b) =>
@@ -75,10 +87,14 @@ function fakeD1() {
             const row = rows.find((r) => r.id === id);
             const assignments = sql
               .slice('UPDATE items SET '.length, sql.indexOf(' WHERE id = ?'))
-              .split(', ')
-              .map((part) => part.replace(' = ?', ''));
-            assignments.forEach((col, i) => {
-              row[col] = params[i];
+              .split(', ');
+            let paramIndex = 0;
+            assignments.forEach((part) => {
+              const eq = part.indexOf(' = ');
+              const col = part.slice(0, eq);
+              const raw = part.slice(eq + 3);
+              row[col] =
+                raw === '?' ? params[paramIndex++] : raw.replace(/^'|'$/g, '');
             });
           } else if (sql.includes('INSERT OR REPLACE INTO pairing_codes')) {
             pairing.row = {
@@ -93,6 +109,11 @@ function fakeD1() {
             if (pairing.row) pairing.row.attempts += 1;
           } else if (sql.includes('UPDATE pairing_codes SET used_at')) {
             if (pairing.row) pairing.row.used_at = params[0];
+          } else if (sql.includes('INSERT OR IGNORE INTO custom_categories')) {
+            if (!categories.includes(params[0])) categories.push(params[0]);
+          } else if (sql.startsWith('DELETE FROM custom_categories')) {
+            const idx = categories.indexOf(params[0]);
+            if (idx !== -1) categories.splice(idx, 1);
           } else if (sql.startsWith('DELETE FROM items')) {
             const idx = rows.findIndex((r) => r.id === params[0]);
             if (idx !== -1) rows.splice(idx, 1);
@@ -1306,4 +1327,150 @@ test('worker session: URL author wins over viewer username in logged-in JSON', a
   );
   assert.equal(meta.author, 'xian5280');
   assert.match(meta.caption, /貼文文字/);
+});
+
+test('worker media: enrich stores all media_urls, rowToItem returns them', async () => {
+  const { handleRequest, enrichAndAnalyzeItem, normalizeMediaUrls } =
+    await loadWorker();
+  // normalize: dedupe by path, cap, type preserved, junk dropped
+  const normalized = normalizeMediaUrls([
+    { url: 'https://scontent.cdninstagram.com/v/a.jpg?oh=1', type: 'image' },
+    { url: 'https://scontent.cdninstagram.com/v/a.jpg?oh=2', type: 'image' },
+    { url: 'https://scontent.cdninstagram.com/v/b.mp4?oh=3', type: 'video' },
+    'not-a-url',
+    { url: 'http://insecure.example.com/c.jpg', type: 'image' }
+  ]);
+  assert.equal(normalized.length, 2);
+  assert.equal(normalized[1].type, 'video');
+
+  const env = makeEnv();
+  const token = 'test-token-123';
+  const created = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: { url: 'https://www.instagram.com/p/CAROUSEL1/', skipEnrich: true }
+    }),
+    env
+  );
+  const { item } = await created.json();
+  assert.deepEqual(item.mediaUrls, []);
+
+  const fakeFetch = async () =>
+    new Response(MEDIA_HTML, { status: 200, headers: { 'Content-Type': 'text/html' } });
+  const enriched = await enrichAndAnalyzeItem(env, item.id, fakeFetch, {});
+  assert.equal(enriched.fetchStatus, 'done');
+  // photo1 + photo2 + clip from MEDIA_HTML fixture
+  assert.equal(enriched.mediaUrls.length, 3);
+  assert.equal(
+    enriched.mediaUrls.filter((m) => m.type === 'image').length,
+    2
+  );
+  assert.ok(enriched.previewUrl.includes('photo1.jpg'));
+
+  const list = await handleRequest(req('GET', '/items', { token }), env);
+  const listed = (await list.json()).items[0];
+  assert.equal(listed.mediaUrls.length, 3);
+});
+
+test('worker: batch delete removes listed ids, reports missing', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = makeEnv();
+  const token = 'test-token-123';
+  const ids = [];
+  for (const code of ['DEL1', 'DEL2', 'KEEP1']) {
+    const res = await handleRequest(
+      req('POST', '/items', {
+        token,
+        body: { url: `https://www.threads.com/@a/post/${code}`, skipEnrich: true }
+      }),
+      env
+    );
+    ids.push((await res.json()).item.id);
+  }
+  const noAuth = await handleRequest(
+    req('POST', '/items/batch-delete', { body: { ids } }),
+    env
+  );
+  assert.equal(noAuth.status, 401);
+
+  const res = await handleRequest(
+    req('POST', '/items/batch-delete', {
+      token,
+      body: { ids: [ids[0], ids[1], 'missing-id', ids[0]] }
+    }),
+    env
+  );
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.deleted, 2);
+  assert.deepEqual(body.missing, ['missing-id']);
+  assert.equal(env.DB.rows.length, 1);
+  assert.equal(env.DB.rows[0].id, ids[2]);
+
+  const empty = await handleRequest(
+    req('POST', '/items/batch-delete', { token, body: { ids: [] } }),
+    env
+  );
+  assert.equal(empty.status, 400);
+});
+
+test('worker categories: create/list/delete custom, items become uncategorized', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = makeEnv();
+  const token = 'test-token-123';
+
+  const created = await handleRequest(
+    req('POST', '/categories', { token, body: { name: '  旅行靈感 ' } }),
+    env
+  );
+  assert.equal(created.status, 201);
+  assert.deepEqual((await created.json()).categories, ['旅行靈感']);
+
+  const dup = await handleRequest(
+    req('POST', '/categories', { token, body: { name: '旅行靈感' } }),
+    env
+  );
+  assert.equal(dup.status, 200);
+
+  const fixed = await handleRequest(
+    req('POST', '/categories', { token, body: { name: '釜山' } }),
+    env
+  );
+  assert.equal(fixed.status, 409);
+
+  // An item filed under the custom category.
+  const itemRes = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: {
+        url: 'https://www.threads.com/@a/post/CAT1',
+        collection: '旅行靈感',
+        skipEnrich: true
+      }
+    }),
+    env
+  );
+  const { item } = await itemRes.json();
+  assert.equal(item.collection, '旅行靈感');
+
+  const list = await handleRequest(req('GET', '/categories', { token }), env);
+  assert.deepEqual((await list.json()).categories, ['旅行靈感']);
+
+  const del = await handleRequest(
+    req('DELETE', '/categories/' + encodeURIComponent('旅行靈感'), { token }),
+    env
+  );
+  assert.equal(del.status, 200);
+  const delBody = await del.json();
+  assert.equal(delBody.uncategorized, 1);
+  assert.deepEqual(delBody.categories, []);
+  // Item survives, now uncategorized.
+  assert.equal(env.DB.rows.length, 1);
+  assert.equal(env.DB.rows[0].collection, '');
+
+  const delFixed = await handleRequest(
+    req('DELETE', '/categories/' + encodeURIComponent('釜山'), { token }),
+    env
+  );
+  assert.equal(delFixed.status, 400);
 });

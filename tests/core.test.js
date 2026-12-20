@@ -512,3 +512,53 @@ test('cardText: summary first, then caption, then notes, truncated', () => {
   assert.equal(long.length, 51);
   assert.ok(long.endsWith('…'));
 });
+
+test('media helpers: itemImages fallback, video, filename, categories', () => {
+  const item = {
+    author: 'some.user',
+    previewUrl: 'https://cdn.example.com/cover.jpg',
+    mediaUrls: [
+      { url: 'https://cdn.example.com/1.jpg?oh=1', type: 'image' },
+      { url: 'https://cdn.example.com/1.jpg?oh=2', type: 'image' },
+      { url: 'https://cdn.example.com/2.png', type: 'image' },
+      { url: 'https://cdn.example.com/clip.mp4', type: 'video' },
+      { url: 'junk', type: 'image' }
+    ]
+  };
+  assert.deepEqual(Core.itemImages(item), [
+    'https://cdn.example.com/1.jpg?oh=1',
+    'https://cdn.example.com/2.png'
+  ]);
+  assert.equal(Core.itemVideoUrl(item), 'https://cdn.example.com/clip.mp4');
+  assert.deepEqual(Core.itemImages({ previewUrl: 'https://x/y.jpg' }), [
+    'https://x/y.jpg'
+  ]);
+  assert.deepEqual(Core.itemImages({}), []);
+  assert.equal(
+    Core.downloadFilename(item, 1, 'https://cdn.example.com/2.png', 'image'),
+    'some.user-2.png'
+  );
+  assert.equal(
+    Core.downloadFilename({}, 0, 'https://cdn.example.com/v', 'video'),
+    'save-link-1.mp4'
+  );
+  assert.deepEqual(
+    Core.normalizeCustomCategories([' 旅行 ', '旅行', '釜山', '未分類', '', '美食地圖']),
+    ['旅行', '美食地圖']
+  );
+  const counts = Core.categoryCounts(
+    [{ collection: '旅行' }, { collection: '' }, { collection: '釜山' }],
+    ['旅行']
+  );
+  assert.equal(counts['旅行'], 1);
+  assert.equal(counts.uncategorized, 1);
+  assert.equal(counts.total, 3);
+  // sanitize keeps mediaUrls
+  const sanitized = Core.sanitizeImportedItems({
+    items: [{
+      url: 'https://www.instagram.com/p/ABC/',
+      mediaUrls: [{ url: 'https://cdn.example.com/1.jpg', type: 'image' }]
+    }]
+  });
+  assert.equal(sanitized.items[0].mediaUrls.length, 1);
+});
