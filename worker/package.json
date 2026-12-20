@@ -1,0 +1,12 @@
+{
+  "description": "Saved Post Vault 同步後端（Cloudflare Worker + D1）",
+  "license": "MIT",
+  "name": "saved-post-vault-worker",
+  "private": true,
+  "scripts": {
+    "deploy": "npx wrangler deploy",
+    "dev": "npx wrangler dev"
+  },
+  "type": "module",
+  "version": "1.0.0"
+}

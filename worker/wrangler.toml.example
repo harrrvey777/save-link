@@ -1,0 +1,26 @@
+# Saved Post Vault — Cloudflare Worker 設定範例
+#
+# 使用方式：
+#   1. 把這個檔案複製成 wrangler.toml（同一個資料夾）
+#   2. 建立 D1 資料庫： npx wrangler d1 create saved-post-vault
+#      把指令輸出的 database_id 貼到下面取代 REPLACE_WITH_YOUR_DATABASE_ID
+#   3. 套用 schema：     npx wrangler d1 execute saved-post-vault --remote --file=./schema.sql
+#   4. 設定你的密鑰：    npx wrangler secret put API_TOKEN
+#      （自己想一組夠長的隨機字串；不要寫進這個檔案、不要 commit 到 git）
+#   5. 部署：            npx wrangler deploy
+#
+# wrangler.toml 本身不含密鑰，可以 commit；但 database_id 是你自己的，
+# 若不想公開，部署完可把 wrangler.toml 加進 .gitignore。
+
+name = "saved-post-vault"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "saved-post-vault"
+database_id = "REPLACE_WITH_YOUR_DATABASE_ID"
+
+# Workers AI（免費額度）：Whisper 轉錄、摘要/分類、截圖看圖分析
+[ai]
+binding = "AI"
