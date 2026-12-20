@@ -452,3 +452,10 @@ test('sanitizeImportedItems preserves AI enrichment fields', () => {
   assert.equal(item.fetchStatus, 'done');
   assert.equal(item.mediaType, 'video');
 });
+
+
+test('normalizePairCode tolerates case, spaces and hyphens', () => {
+  assert.equal(Core.normalizePairCode(' ab3k-9xyz q2 '), 'AB3K9XYZQ2');
+  assert.equal(Core.normalizePairCode(''), '');
+  assert.equal(Core.normalizePairCode(null), '');
+});

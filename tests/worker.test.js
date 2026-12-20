@@ -17,8 +17,10 @@ const COLUMNS = [
 
 function fakeD1() {
   const rows = [];
+  const pairing = { row: null };
   return {
     rows,
+    pairing,
     prepare(sql) {
       let params = [];
       const stmt = {
@@ -27,6 +29,9 @@ function fakeD1() {
           return stmt;
         },
         async first() {
+          if (sql.includes('FROM pairing_codes')) {
+            return pairing.row;
+          }
           if (sql.includes('WHERE dedupe_key = ?')) {
             return rows.find((r) => r.dedupe_key === params[0]) || null;
           }
@@ -75,6 +80,19 @@ function fakeD1() {
             assignments.forEach((col, i) => {
               row[col] = params[i];
             });
+          } else if (sql.includes('INSERT OR REPLACE INTO pairing_codes')) {
+            pairing.row = {
+              id: 1,
+              code_hash: params[0],
+              expires_at: params[1],
+              attempts: 0,
+              used_at: '',
+              created_at: params[2]
+            };
+          } else if (sql.includes('UPDATE pairing_codes SET attempts')) {
+            if (pairing.row) pairing.row.attempts += 1;
+          } else if (sql.includes('UPDATE pairing_codes SET used_at')) {
+            if (pairing.row) pairing.row.used_at = params[0];
           } else if (sql.startsWith('DELETE FROM items')) {
             const idx = rows.findIndex((r) => r.id === params[0]);
             if (idx !== -1) rows.splice(idx, 1);
@@ -769,4 +787,101 @@ test('worker media: og:image fills cover when structured media is video-only', a
   assert.equal(media.length, 2);
   assert.ok(media.some((m) => m.type === 'image' && m.url.includes('cover.jpg')));
   assert.ok(media.some((m) => m.type === 'video' && m.url.includes('clip.mp4')));
+});
+
+
+test('worker: pairing create requires auth, claim returns token once', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = makeEnv();
+  const noAuth = await handleRequest(req('POST', '/pair/create', { body: {} }), env);
+  assert.equal(noAuth.status, 401);
+
+  const created = await handleRequest(
+    req('POST', '/pair/create', { token: 'test-token-123', body: {} }),
+    env
+  );
+  assert.equal(created.status, 200);
+  const { code, expiresAt } = await created.json();
+  assert.match(code, /^[A-Z0-9]{10}$/);
+  assert.ok(new Date(expiresAt).getTime() > Date.now());
+  // Only the hash is stored, never the plain code.
+  assert.notEqual(env.DB.pairing.row.code_hash, code);
+  assert.equal(env.DB.pairing.row.code_hash.length, 64);
+
+  const claimed = await handleRequest(
+    req('POST', '/pair/claim', { body: { code: code.toLowerCase() } }),
+    env
+  );
+  assert.equal(claimed.status, 200);
+  const data = await claimed.json();
+  assert.equal(data.token, 'test-token-123');
+  assert.equal(data.backendUrl, 'https://vault.example.workers.dev');
+
+  const again = await handleRequest(
+    req('POST', '/pair/claim', { body: { code } }),
+    env
+  );
+  assert.equal(again.status, 401);
+});
+
+test('worker: pairing wrong codes lock after 5 attempts, expiry rejected', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = makeEnv();
+  const created = await handleRequest(
+    req('POST', '/pair/create', { token: 'test-token-123', body: {} }),
+    env
+  );
+  const { code } = await created.json();
+  for (let i = 0; i < 5; i++) {
+    const wrong = await handleRequest(
+      req('POST', '/pair/claim', { body: { code: 'WRONGCODE1' } }),
+      env
+    );
+    assert.equal(wrong.status, 401);
+  }
+  const locked = await handleRequest(
+    req('POST', '/pair/claim', { body: { code } }),
+    env
+  );
+  assert.equal(locked.status, 401);
+
+  // Fresh code, then force expiry.
+  const created2 = await handleRequest(
+    req('POST', '/pair/create', { token: 'test-token-123', body: {} }),
+    env
+  );
+  const second = await created2.json();
+  env.DB.pairing.row.expires_at = new Date(Date.now() - 1000).toISOString();
+  const expired = await handleRequest(
+    req('POST', '/pair/claim', { body: { code: second.code } }),
+    env
+  );
+  assert.equal(expired.status, 401);
+});
+
+test('worker: new pairing code invalidates the previous one', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = makeEnv();
+  const first = await (
+    await handleRequest(
+      req('POST', '/pair/create', { token: 'test-token-123', body: {} }),
+      env
+    )
+  ).json();
+  const second = await (
+    await handleRequest(
+      req('POST', '/pair/create', { token: 'test-token-123', body: {} }),
+      env
+    )
+  ).json();
+  const oldClaim = await handleRequest(
+    req('POST', '/pair/claim', { body: { code: first.code } }),
+    env
+  );
+  assert.equal(oldClaim.status, 401);
+  const newClaim = await handleRequest(
+    req('POST', '/pair/claim', { body: { code: second.code } }),
+    env
+  );
+  assert.equal(newClaim.status, 200);
 });
