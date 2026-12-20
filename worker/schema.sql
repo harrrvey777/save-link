@@ -30,7 +30,13 @@ CREATE TABLE IF NOT EXISTS items (
   fetch_status     TEXT NOT NULL DEFAULT 'pending',
   analysis_status  TEXT NOT NULL DEFAULT 'pending',
   media_type       TEXT NOT NULL DEFAULT '',
-  fetch_error      TEXT NOT NULL DEFAULT ''
+  fetch_error      TEXT NOT NULL DEFAULT '',
+  media_urls       TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE TABLE IF NOT EXISTS custom_categories (
+  name       TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_items_created_at ON items (created_at DESC);
