@@ -979,3 +979,124 @@ test('worker embed: still nothing anywhere stays partial, not done', async () =>
   assert.equal(row.caption, '');
   assert.match(row.fetch_error, /重新分析|上傳截圖/);
 });
+
+/* ---------- logged-in session fallback (META_SESSION_COOKIE) ---------- */
+
+const SESSION_COOKIE = 'sessionid=test-session-value; ds_user_id=12345';
+const SESSION_CAPTION_HTML = `<html><head>
+<meta property="og:description" content="xian5280 on Threads: 受眾限制貼文的完整文字在這裡">
+<meta property="og:image" content="https://scontent.cdninstagram.com/v/session-cover.jpg?oh=1">
+</head><body></body></html>`;
+
+test('worker session: anonymous shell then cookie retry succeeds, status done', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = { ...makeEnv(), META_SESSION_COOKIE: SESSION_COOKIE };
+  const token = 'test-token-123';
+  const shell =
+    '<html><head><title>Threads</title></head><body>登入 Threads 查看</body></html>';
+  const calls = [];
+  const fakeFetch = async (url, init = {}) => {
+    const cookie = (init.headers && init.headers.Cookie) || '';
+    calls.push({ url: String(url), cookie });
+    if (cookie) return new Response(SESSION_CAPTION_HTML, { status: 200 });
+    return new Response(shell, { status: 200 });
+  };
+  const jobs = [];
+  const ctx = { waitUntil: (job) => jobs.push(job) };
+  const created = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: {
+        url: 'https://www.threads.com/@xian5280/post/XYZ789',
+        source: 'ios-shortcut'
+      }
+    }),
+    env,
+    fakeFetch,
+    ctx
+  );
+  assert.equal(created.status, 201);
+  await Promise.all(jobs);
+  const row = env.DB.rows[0];
+  assert.equal(row.fetch_status, 'done');
+  assert.match(row.caption, /受眾限制貼文的完整文字/);
+  assert.match(row.preview_url, /session-cover\.jpg/);
+  const cookieCalls = calls.filter((c) => c.cookie);
+  assert.equal(cookieCalls.length, 1);
+  assert.equal(cookieCalls[0].cookie, SESSION_COOKIE);
+  assert.ok(!JSON.stringify(row).includes('test-session-value'));
+});
+
+test('worker session: no cookie configured sends no Cookie header, health reports false', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = makeEnv();
+  const token = 'test-token-123';
+  const health = await handleRequest(req('GET', '/health'), env);
+  assert.equal((await health.json()).sessionConfigured, false);
+
+  const shell =
+    '<html><head><title>Threads</title></head><body>登入 Threads 查看</body></html>';
+  let sawCookie = false;
+  const fakeFetch = async (url, init = {}) => {
+    if (init.headers && init.headers.Cookie) sawCookie = true;
+    return new Response(shell, { status: 200 });
+  };
+  const jobs = [];
+  const ctx = { waitUntil: (job) => jobs.push(job) };
+  await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: {
+        url: 'https://www.threads.com/@xian5280/post/XYZ789',
+        source: 'ios-shortcut'
+      }
+    }),
+    env,
+    fakeFetch,
+    ctx
+  );
+  await Promise.all(jobs);
+  assert.equal(sawCookie, false);
+  assert.notEqual(env.DB.rows[0].fetch_status, 'done');
+});
+
+test('worker session: expired session marks fetch_error, no retry, no cookie leak', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = { ...makeEnv(), META_SESSION_COOKIE: SESSION_COOKIE };
+  const token = 'test-token-123';
+  const health = await handleRequest(req('GET', '/health'), env);
+  const healthBody = await health.json();
+  assert.equal(healthBody.sessionConfigured, true);
+  assert.ok(!JSON.stringify(healthBody).includes('test-session-value'));
+
+  const shell =
+    '<html><head><title>Threads</title></head><body>登入 Threads 查看</body></html>';
+  let cookieCalls = 0;
+  const fakeFetch = async (url, init = {}) => {
+    if (init.headers && init.headers.Cookie) {
+      cookieCalls += 1;
+      return new Response('unauthorized', { status: 401 });
+    }
+    return new Response(shell, { status: 200 });
+  };
+  const jobs = [];
+  const ctx = { waitUntil: (job) => jobs.push(job) };
+  await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: {
+        url: 'https://www.threads.com/@xian5280/post/XYZ789',
+        source: 'ios-shortcut'
+      }
+    }),
+    env,
+    fakeFetch,
+    ctx
+  );
+  await Promise.all(jobs);
+  const row = env.DB.rows[0];
+  assert.equal(cookieCalls, 1);
+  assert.match(row.fetch_error, /session 可能已過期或被平台限制/);
+  assert.ok(!row.fetch_error.includes('test-session-value'));
+  assert.ok(!JSON.stringify(row).includes('test-session-value'));
+});
