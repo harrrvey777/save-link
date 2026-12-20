@@ -562,3 +562,21 @@ test('media helpers: itemImages fallback, video, filename, categories', () => {
   });
   assert.equal(sanitized.items[0].mediaUrls.length, 1);
 });
+
+test('fetchStatusBadge: stale analyzing shows 分析逾時', () => {
+  const now = Date.parse('2026-12-20T15:00:00Z');
+  const fresh = {
+    fetchStatus: 'fetching',
+    analysisStatus: 'analyzing',
+    enrichStartedAt: '2026-12-20T14:58:00Z'
+  };
+  const stale = { ...fresh, enrichStartedAt: '2026-12-20T13:00:00Z' };
+  assert.equal(Core.fetchStatusBadge(fresh, now), '分析中');
+  assert.equal(Core.fetchStatusBadge(stale, now), '分析逾時');
+  assert.equal(Core.isStaleEnrich(stale, now), true);
+  assert.equal(Core.isStaleEnrich(fresh, now), false);
+  assert.equal(
+    Core.isStaleEnrich({ fetchStatus: 'done', analysisStatus: 'done' }, now),
+    false
+  );
+});

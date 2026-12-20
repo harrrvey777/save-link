@@ -1474,3 +1474,184 @@ test('worker categories: create/list/delete custom, items become uncategorized',
   );
   assert.equal(delFixed.status, 400);
 });
+
+test('worker media: escaped carousel JSON (edge_sidecar/carousel_media) all images in order', async () => {
+  const { extractMediaFromHtml } = await loadWorker();
+  // Logged-in __bbox style: whole JSON quote-escaped.
+  const inner = JSON.stringify({
+    edge_sidecar_to_children: {
+      edges: [1, 2, 3].map((n) => ({
+        node: {
+          display_resources: [
+            { config_width: 320, config_height: 320, src: `https://scontent.cdninstagram.com/v/side${n}.jpg?oh=s` },
+            { config_width: 1080, config_height: 1080, src: `https://scontent.cdninstagram.com/v/side${n}.jpg?oh=b` }
+          ],
+          display_url: `https://scontent.cdninstagram.com/v/side${n}.jpg?oh=d`
+        }
+      }))
+    },
+    carousel_media: [4, 5].map((n) => ({
+      image_versions2: {
+        candidates: [
+          { width: 1080, height: 1080, url: `https://scontent.cdninstagram.com/v/car${n}.jpg?oh=b` }
+        ]
+      }
+    })),
+    owner: { profile_pic_url: 'https://scontent.cdninstagram.com/v/profile_pic.jpg' }
+  });
+  const html = '<script>{"bbox":"' + inner.replace(/"/g, '\\"') + '"}</script>';
+  const media = extractMediaFromHtml(html);
+  const images = media.filter((m) => m.type === 'image').map((m) => m.url);
+  assert.equal(images.length, 5);
+  assert.ok(images[0].includes('side1.jpg?oh=b'));
+  assert.ok(images[2].includes('side3.jpg'));
+  assert.ok(images[4].includes('car5.jpg'));
+  assert.ok(!images.some((u) => u.includes('profile_pic')));
+});
+
+test('worker media: session supplements carousel when anon got caption + 1 image', async () => {
+  const { handleRequest, enrichAndAnalyzeItem } = await loadWorker();
+  const env = makeEnv();
+  env.META_SESSION_COOKIE = 'sessionid=abc; ds_user_id=123';
+  const token = 'test-token-123';
+  const created = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: { url: 'https://www.threads.com/@a/post/CAROUSEL2', skipEnrich: true }
+    }),
+    env
+  );
+  const { item } = await created.json();
+  const anonHtml =
+    '<meta property="og:image" content="https://scontent.cdninstagram.com/v/p1.jpg?oh=og">' +
+    '<script>{"caption":{"text":"多圖貼文文字"}}</script>';
+  const sessionHtml =
+    '<script>{"is_logged_in":true,"carousel_media":[' +
+    [1, 2, 3]
+      .map(
+        (n) =>
+          `{"image_versions2":{"candidates":[{"width":1080,"height":1080,"url":"https://scontent.cdninstagram.com/v/p${n}.jpg?oh=b"}]}}`
+      )
+      .join(',') +
+    ']}</script>';
+  let sessionCalls = 0;
+  const fakeFetch = async (url, opts = {}) => {
+    const cookie = (opts.headers && opts.headers.Cookie) || '';
+    if (cookie) sessionCalls += 1;
+    return new Response(cookie ? sessionHtml : anonHtml, { status: 200 });
+  };
+  const enriched = await enrichAndAnalyzeItem(env, item.id, fakeFetch, {});
+  assert.equal(enriched.fetchStatus, 'done');
+  assert.ok(sessionCalls >= 1);
+  assert.equal(
+    enriched.mediaUrls.filter((m) => m.type === 'image').length,
+    3
+  );
+});
+
+test('worker enrich: unexpected throw settles status, never stuck analyzing', async () => {
+  const { handleRequest, enrichAndAnalyzeItem } = await loadWorker();
+  const env = makeEnv();
+  const token = 'test-token-123';
+  const created = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: { url: 'https://www.threads.com/@a/post/BOOM1', skipEnrich: true }
+    }),
+    env
+  );
+  const { item } = await created.json();
+  const fakeFetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => null },
+    text: async () => { throw new Error('body stream died'); }
+  });
+  const settled = await enrichAndAnalyzeItem(env, item.id, fakeFetch, {});
+  assert.notEqual(settled.fetchStatus, 'fetching');
+  assert.notEqual(settled.analysisStatus, 'analyzing');
+  assert.match(settled.fetchError, /中斷|重新分析/);
+});
+
+test('worker stale: GET /items repairs stuck fetching/analyzing rows', async () => {
+  const { handleRequest, isStaleEnrichRow } = await loadWorker();
+  const env = makeEnv();
+  const token = 'test-token-123';
+  const created = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: { url: 'https://www.instagram.com/p/STALE1/', skipEnrich: true }
+    }),
+    env
+  );
+  const { item } = await created.json();
+  const row = env.DB.rows.find((r) => r.id === item.id);
+  const old = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  row.fetch_status = 'fetching';
+  row.analysis_status = 'analyzing';
+  row.enrich_started_at = old;
+  row.updated_at = old;
+  assert.equal(isStaleEnrichRow(row), true);
+  assert.equal(
+    isStaleEnrichRow({ ...row, enrich_started_at: new Date().toISOString() }),
+    false
+  );
+
+  const fakeFetch = async () =>
+    new Response(MEDIA_HTML, { status: 200, headers: { 'Content-Type': 'text/html' } });
+  const list = await handleRequest(req('GET', '/items', { token }), env, fakeFetch);
+  assert.equal(list.status, 200);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(row.fetch_status, 'done');
+  assert.notEqual(row.analysis_status, 'analyzing');
+  assert.ok(JSON.parse(row.media_urls).length >= 3);
+});
+
+test('worker PUT: empty enriched fields do not wipe backend media/caption', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = makeEnv();
+  const token = 'test-token-123';
+  const created = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: { url: 'https://www.instagram.com/p/KEEP1/', skipEnrich: true }
+    }),
+    env
+  );
+  const { item } = await created.json();
+  const row = env.DB.rows.find((r) => r.id === item.id);
+  row.media_urls = JSON.stringify([
+    { url: 'https://scontent.cdninstagram.com/v/a.jpg', type: 'image' }
+  ]);
+  row.caption = '後端抓到的文字';
+  row.preview_url = 'https://scontent.cdninstagram.com/v/a.jpg';
+  const res = await handleRequest(
+    req('PUT', '/items/' + item.id, {
+      token,
+      body: { title: '新標題', mediaUrls: [], caption: '', previewUrl: '' }
+    }),
+    env
+  );
+  assert.equal(res.status, 200);
+  const updated = (await res.json()).item;
+  assert.equal(updated.title, '新標題');
+  assert.equal(updated.mediaUrls.length, 1);
+  assert.equal(updated.caption, '後端抓到的文字');
+  assert.ok(updated.previewUrl.includes('a.jpg'));
+});
+
+test('worker media: same pathname on different CDN hosts dedupes', async () => {
+  const { extractMediaFromHtml, mergeMedia } = await loadWorker();
+  const html =
+    '<script>{"carousel_media":[' +
+    '{"image_versions2":{"candidates":[{"width":1080,"height":1080,"url":"https://scontent-atl3-1.cdninstagram.com/v/t51/a_1_n.jpg?oh=1"}]}},' +
+    '{"image_versions2":{"candidates":[{"width":1080,"height":1080,"url":"https://scontent-dfw5-1.cdninstagram.com/v/t51/a_1_n.jpg?oh=2"}]}},' +
+    '{"image_versions2":{"candidates":[{"width":1080,"height":1080,"url":"https://scontent-dfw5-1.cdninstagram.com/v/t51/b_2_n.jpg?oh=3"}]}}' +
+    ']}</script>';
+  assert.equal(extractMediaFromHtml(html).length, 2);
+  const merged = mergeMedia(
+    [{ url: 'https://scontent-atl3-1.cdninstagram.com/v/t51/a_1_n.jpg?oh=1', type: 'image' }],
+    [{ url: 'https://scontent-dfw5-1.cdninstagram.com/v/t51/a_1_n.jpg?oh=2', type: 'image' }]
+  );
+  assert.equal(merged.length, 1);
+});
