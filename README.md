@@ -173,7 +173,8 @@ AI 產生摘要、重點、自動分類（固定五分類：釜山／心理／�
 不會拿它做其他事。未設定時行為與純匿名抓取完全相同。
 
 設定方式（二選一，值只填完整 Cookie header，形如
-`sessionid=...; ds_user_id=...`，不要加 `Cookie:` 前綴）：
+`sessionid=...; ds_user_id=...`，不要加 `Cookie:` 前綴；
+若瀏覽器裡也有 `csrftoken` 可一併附上）：
 
 ```bash
 cd worker
@@ -186,7 +187,11 @@ Settings → Variables and Secrets → Add → 類型選 Secret，
 名稱填 `META_SESSION_COOKIE`，值貼上 cookie 後儲存並部署。
 
 設定後開 `/health`，`sessionConfigured: true` 代表後端已讀到（只回布林，
-不會回傳 cookie 內容）。
+不會回傳 cookie 內容）。要確認 session 是否真的登入成功，可帶
+Bearer token 呼叫 `GET /session/check`（可加 `?url=<貼文連結>`）：
+只回 HTTP 狀態、登入標記與 og 標籤等布林診斷，不回 cookie 或頁面內容。
+若診斷顯示已登入但貼文仍抓不到文字，多半是小號未通過敏感內容確認、
+年齡不足或需追蹤作者；先用小號在手機上開啟該貼文確認能看。
 
 注意事項：
 
