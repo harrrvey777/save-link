@@ -164,6 +164,41 @@ AI 產生摘要、重點、自動分類（固定五分類：釜山／心理／�
   壓縮後的小圖存在資料庫。
 - 免後端模式仍可本機收藏、分類、搜尋與上傳截圖保存，但沒有 AI 分析。
 
+### 選用：登入 session 備援抓取（受眾限制貼文）
+
+匿名抓取遇到受眾限制（年齡／敏感內容）貼文時，平台常只回空殼頁面。
+你可以另外準備一個**小號**（不要用主帳號），把它的登入 session cookie
+設成 Worker secret `META_SESSION_COOKIE`；後端只在匿名抓不到時，才帶
+這個 session 重抓一次（每則收藏最多一次主頁請求，必要時加一次 embed），
+不會拿它做其他事。未設定時行為與純匿名抓取完全相同。
+
+設定方式（二選一，值只填完整 Cookie header，形如
+`sessionid=...; ds_user_id=...`，不要加 `Cookie:` 前綴）：
+
+```bash
+cd worker
+npx wrangler secret put META_SESSION_COOKIE
+# 貼上 cookie 值後按 Enter；值只存在 Cloudflare，不會進 repo
+```
+
+或到 Cloudflare dashboard：Workers & Pages → `saved-post-vault` →
+Settings → Variables and Secrets → Add → 類型選 Secret，
+名稱填 `META_SESSION_COOKIE`，值貼上 cookie 後儲存並部署。
+
+設定後開 `/health`，`sessionConfigured: true` 代表後端已讀到（只回布林，
+不會回傳 cookie 內容）。
+
+注意事項：
+
+- **session 會過期**（幾週到幾個月）。過期或帳號被限制時，收藏會標示
+  「登入 session 可能已過期或被平台限制」；重新登入小號取得新的 cookie，
+  重跑上面的 `wrangler secret put`（或在 dashboard 編輯該 secret）即可更新，
+  不需要改程式。
+- 自動化抓取違反 Meta 條款，帳號有被限制或停用的風險；請用小號，
+  且先在手機上用小號通過年齡／敏感內容確認。私人帳號或指定好友貼文，
+  小號沒被核准追蹤一樣抓不到。
+- cookie 等同登入憑證：不要寫進任何檔案、不要 commit、不要分享到聊天。
+
 ### 第三步：建立 iOS 捷徑（分享選單一鍵背景收藏）
 
 1. 開啟「捷徑」App → 右上角「+」新增捷徑，命名為「**收藏到 Vault**」。
