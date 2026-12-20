@@ -1100,3 +1100,210 @@ test('worker session: expired session marks fetch_error, no retry, no cookie lea
   assert.ok(!row.fetch_error.includes('test-session-value'));
   assert.ok(!JSON.stringify(row).includes('test-session-value'));
 });
+
+/* ---------- session diagnostics + redirect/canonical fixes ---------- */
+
+test('worker session: cleanPostUrl canonicalizes threads host, strips tracking', async () => {
+  const { cleanPostUrl } = await loadWorker();
+  assert.equal(
+    cleanPostUrl('https://threads.com/@xian5280/post/ABC?xmt=zzz&slof=1'),
+    'https://www.threads.com/@xian5280/post/ABC'
+  );
+  assert.equal(
+    cleanPostUrl('https://www.threads.net/@a/post/B?xmt=1'),
+    'https://www.threads.com/@a/post/B'
+  );
+  assert.equal(
+    cleanPostUrl('https://instagram.com/reel/XYZ/?igsh=1'),
+    'https://www.instagram.com/reel/XYZ/'
+  );
+});
+
+test('worker session: cookie normalization strips prefix/quotes/newlines, info has no values', async () => {
+  const { normalizeSessionCookie, sessionCookieInfo } = await loadWorker();
+  assert.equal(
+    normalizeSessionCookie('Cookie: sessionid=abc; ds_user_id=42\n'),
+    'sessionid=abc; ds_user_id=42'
+  );
+  const info = sessionCookieInfo(
+    'Cookie: sessionid=secret-value; ds_user_id=42; csrftoken=tok'
+  );
+  assert.equal(info.hasSessionId, true);
+  assert.equal(info.hasDsUserId, true);
+  assert.equal(info.hasCsrfToken, true);
+  assert.equal(info.hadCookiePrefix, true);
+  assert.ok(!JSON.stringify(info).includes('secret-value'));
+});
+
+test('worker session: escaped __bbox JSON caption is parsed', async () => {
+  const { extractMetadataFromHtml } = await loadWorker();
+  const html =
+    '<script type="application/json" data-sjs>' +
+    '{"require":[["ScheduledServerJS",null,null,[{"__bbox":{' +
+    '\\"caption\\":{\\"text\\":\\"登入後才看得到的貼文文字\\"},' +
+    '\\"user\\":{\\"username\\":\\"xian5280\\"}' +
+    '}}]]]}' +
+    '</script>';
+  const meta = extractMetadataFromHtml(
+    html,
+    'https://www.threads.com/@xian5280/post/ABC'
+  );
+  assert.match(meta.caption, /登入後才看得到的貼文文字/);
+});
+
+test('worker session: cookie re-sent across threads.com redirect hop', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = { ...makeEnv(), META_SESSION_COOKIE: SESSION_COOKIE };
+  const token = 'test-token-123';
+  const shell = '<html><head><title>Threads</title></head><body>登入 Threads</body></html>';
+  const calls = [];
+  const fakeFetch = async (url, init = {}) => {
+    const cookie = (init.headers && init.headers.Cookie) || '';
+    calls.push({ url: String(url), cookie });
+    if (cookie && String(url).includes('threads.com/@xian5280/post/ABC')) {
+      // Simulate canonical-host redirect on first session hop.
+      if (!String(url).startsWith('https://www.')) {
+        return new Response(null, {
+          status: 301,
+          headers: { location: 'https://www.threads.com/@xian5280/post/ABC' }
+        });
+      }
+      return new Response(SESSION_CAPTION_HTML, { status: 200 });
+    }
+    return new Response(shell, { status: 200 });
+  };
+  const jobs = [];
+  const ctx = { waitUntil: (job) => jobs.push(job) };
+  await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: {
+        url: 'https://threads.com/@xian5280/post/ABC?xmt=track',
+        source: 'ios-shortcut'
+      }
+    }),
+    env,
+    fakeFetch,
+    ctx
+  );
+  await Promise.all(jobs);
+  const row = env.DB.rows[0];
+  assert.equal(row.fetch_status, 'done');
+  const cookieCalls = calls.filter((c) => c.cookie);
+  assert.ok(cookieCalls.every((c) => c.cookie === SESSION_COOKIE));
+  assert.ok(
+    cookieCalls.some((c) => c.url.startsWith('https://www.threads.com/'))
+  );
+});
+
+test('worker session: logged-in but still empty gives restricted error, not expired', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = { ...makeEnv(), META_SESSION_COOKIE: SESSION_COOKIE };
+  const token = 'test-token-123';
+  const shell = '<html><head><title>Threads</title></head><body>登入 Threads</body></html>';
+  const loggedInEmpty =
+    '<html><body>{"is_logged_in":true,"ds_user_id":"42","username":"altacct"}</body></html>';
+  const fakeFetch = async (url, init = {}) => {
+    if (init.headers && init.headers.Cookie) {
+      return new Response(loggedInEmpty, { status: 200 });
+    }
+    return new Response(shell, { status: 200 });
+  };
+  const jobs = [];
+  const ctx = { waitUntil: (job) => jobs.push(job) };
+  await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: {
+        url: 'https://www.threads.com/@xian5280/post/ABC',
+        source: 'ios-shortcut'
+      }
+    }),
+    env,
+    fakeFetch,
+    ctx
+  );
+  await Promise.all(jobs);
+  const row = env.DB.rows[0];
+  assert.equal(row.fetch_status, 'partial');
+  assert.match(row.fetch_error, /該帳號仍看不到/);
+});
+
+test('worker session/check: auth required, booleans only, no cookie or HTML leak', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = { ...makeEnv(), META_SESSION_COOKIE: SESSION_COOKIE };
+  const token = 'test-token-123';
+  const fakeFetch = async (url, init = {}) => {
+    if (init.headers && init.headers.Cookie) {
+      return new Response(
+        '<html><head><meta property="og:description" content="x on Threads: 診斷文字">' +
+          '<meta property="og:image" content="https://scontent.cdninstagram.com/v/c.jpg">' +
+          '</head><body>{"is_logged_in":true,"ds_user_id":"42"}</body></html>',
+        { status: 200 }
+      );
+    }
+    return new Response('<html><body>登入 Threads</body></html>', {
+      status: 200
+    });
+  };
+  const unauth = await handleRequest(
+    req('GET', '/session/check'),
+    env,
+    fakeFetch
+  );
+  assert.equal(unauth.status, 401);
+
+  const res = await handleRequest(
+    req(
+      'GET',
+      '/session/check?url=' +
+        encodeURIComponent('https://threads.com/@xian5280/post/ABC?xmt=t')
+    ),
+    env,
+    fakeFetch
+  );
+  // req() helper may not carry token unless passed; retry with token below.
+  const authed =
+    res.status === 200
+      ? res
+      : await handleRequest(
+          new Request(
+            'https://worker.test/session/check?url=' +
+              encodeURIComponent('https://threads.com/@xian5280/post/ABC?xmt=t'),
+            { headers: { Authorization: `Bearer ${token}` } }
+          ),
+          env,
+          fakeFetch
+        );
+  assert.equal(authed.status, 200);
+  const body = await authed.json();
+  assert.equal(body.cookie.hasSessionId, true);
+  assert.equal(body.session.httpStatus, 200);
+  assert.equal(body.session.loggedInMarkers, true);
+  assert.equal(body.session.hasOgDescription, true);
+  assert.ok(body.session.parsedCaptionLength > 0);
+  assert.equal(body.anonymous.loginWall, true);
+  assert.ok(!JSON.stringify(body).includes('test-session-value'));
+  assert.ok(!JSON.stringify(body).includes('診斷文字'));
+
+  const bad = await handleRequest(
+    new Request('https://worker.test/session/check?url=https://example.com/x', {
+      headers: { Authorization: `Bearer ${token}` }
+    }),
+    env,
+    fakeFetch
+  );
+  assert.equal(bad.status, 400);
+});
+
+test('worker session: URL author wins over viewer username in logged-in JSON', async () => {
+  const { extractMetadataFromHtml } = await loadWorker();
+  const html =
+    '<html><body>{"user":{"username":"altacct"},"caption":{"text":"貼文文字"}}</body></html>';
+  const meta = extractMetadataFromHtml(
+    html,
+    'https://www.threads.com/@xian5280/post/ABC'
+  );
+  assert.equal(meta.author, 'xian5280');
+  assert.match(meta.caption, /貼文文字/);
+});
