@@ -1,0 +1,772 @@
+'use strict';
+
+/* Worker API tests with an in-memory fake D1 (no Cloudflare account needed). */
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+
+const COLUMNS = [
+  'id', 'url', 'dedupe_key', 'platform', 'author', 'type', 'post_id',
+  'title', 'notes', 'tags', 'collection', 'status', 'priority',
+  'review_date', 'source', 'created_at', 'updated_at', 'last_reviewed_at',
+  'preview_url', 'ai_summary', 'key_points', 'transcript', 'caption',
+  'fetch_status', 'analysis_status', 'media_type', 'fetch_error'
+];
+
+function fakeD1() {
+  const rows = [];
+  return {
+    rows,
+    prepare(sql) {
+      let params = [];
+      const stmt = {
+        bind(...values) {
+          params = values;
+          return stmt;
+        },
+        async first() {
+          if (sql.includes('WHERE dedupe_key = ?')) {
+            return rows.find((r) => r.dedupe_key === params[0]) || null;
+          }
+          if (sql.includes('WHERE id = ?')) {
+            return rows.find((r) => r.id === params[0]) || null;
+          }
+          return null;
+        },
+        async all() {
+          const sorted = rows
+            .slice()
+            .sort((a, b) =>
+              String(b.created_at).localeCompare(String(a.created_at))
+            );
+          return { results: sorted };
+        },
+        async run() {
+          if (sql.startsWith('INSERT INTO items')) {
+            const row = {};
+            COLUMNS.forEach((col) => { row[col] = ''; });
+            const colList = sql
+              .slice(sql.indexOf('(') + 1, sql.indexOf(')'))
+              .split(',')
+              .map((c) => c.trim());
+            const valuesPart = sql.slice(sql.indexOf('VALUES'));
+            const valueList = valuesPart
+              .slice(valuesPart.indexOf('(') + 1, valuesPart.lastIndexOf(')'))
+              .split(/,\s*(?=(?:[^']*'[^']*')*[^']*$)/)
+              .map((v) => v.trim());
+            let paramIndex = 0;
+            colList.forEach((col, i) => {
+              const raw = valueList[i];
+              row[col] =
+                raw === '?'
+                  ? params[paramIndex++]
+                  : raw.replace(/^'|'$/g, '');
+            });
+            rows.push(row);
+          } else if (sql.startsWith('UPDATE items SET')) {
+            const id = params[params.length - 1];
+            const row = rows.find((r) => r.id === id);
+            const assignments = sql
+              .slice('UPDATE items SET '.length, sql.indexOf(' WHERE id = ?'))
+              .split(', ')
+              .map((part) => part.replace(' = ?', ''));
+            assignments.forEach((col, i) => {
+              row[col] = params[i];
+            });
+          } else if (sql.startsWith('DELETE FROM items')) {
+            const idx = rows.findIndex((r) => r.id === params[0]);
+            if (idx !== -1) rows.splice(idx, 1);
+          }
+          return { success: true };
+        }
+      };
+      return stmt;
+    }
+  };
+}
+
+/* POST /items enrichment is best-effort and would otherwise hit the real
+ * network in tests that don't inject a fake fetch; make it fail fast. */
+globalThis.fetch = async () => {
+  throw new Error('network disabled in tests');
+};
+
+let workerPromise = null;
+function loadWorker() {
+  if (!workerPromise) {
+    const url = pathToFileURL(
+      path.join(__dirname, '..', 'worker', 'src', 'index.js')
+    ).href;
+    workerPromise = import(url);
+  }
+  return workerPromise;
+}
+
+function makeEnv() {
+  return { DB: fakeD1(), API_TOKEN: 'test-token-123' };
+}
+
+function req(method, pathname, { token, body } = {}) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (token !== undefined) headers.Authorization = `Bearer ${token}`;
+  return new Request(`https://vault.example.workers.dev${pathname}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+}
+
+test('worker: health is public, items require the bearer token', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = makeEnv();
+  const health = await handleRequest(req('GET', '/health'), env);
+  assert.equal(health.status, 200);
+
+  const noToken = await handleRequest(req('GET', '/items'), env);
+  assert.equal(noToken.status, 401);
+  const wrong = await handleRequest(
+    req('GET', '/items', { token: 'nope-nope-nope' }),
+    env
+  );
+  assert.equal(wrong.status, 401);
+  const ok = await handleRequest(
+    req('GET', '/items', { token: 'test-token-123' }),
+    env
+  );
+  assert.equal(ok.status, 200);
+  assert.deepEqual((await ok.json()).items, []);
+});
+
+test('worker: fails closed when API_TOKEN secret is not set', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = { DB: fakeD1() };
+  const res = await handleRequest(
+    req('GET', '/items', { token: 'anything' }),
+    env
+  );
+  assert.equal(res.status, 500);
+});
+
+test('worker: shortcut POST {url, source} creates, dedupes, extracts from text', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = makeEnv();
+  const token = 'test-token-123';
+
+  const created = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: {
+        url: 'https://www.instagram.com/some.user/reel/ABC123/?igsh=share',
+        source: 'ios-shortcut'
+      }
+    }),
+    env
+  );
+  assert.equal(created.status, 201);
+  const createdBody = await created.json();
+  assert.equal(createdBody.created, true);
+  assert.equal(createdBody.item.platform, 'instagram');
+  assert.equal(createdBody.item.author, 'some.user');
+  assert.equal(createdBody.item.source, 'ios-shortcut');
+  assert.equal(
+    createdBody.item.url,
+    'https://instagram.com/some.user/reel/ABC123'
+  );
+
+  // Same post again (different share shape) -> duplicate, still one row.
+  const dup = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: {
+        text: '看看這篇 https://instagram.com/reel/ABC123/?utm_source=ig',
+        source: 'ios-shortcut'
+      }
+    }),
+    env
+  );
+  assert.equal(dup.status, 200);
+  const dupBody = await dup.json();
+  assert.equal(dupBody.duplicate, true);
+  assert.equal(env.DB.rows.length, 1);
+
+  // Threads link inside text also works.
+  const threads = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: {
+        text: 'https://www.threads.com/@coach/post/XYZ789',
+        source: 'ios-shortcut'
+      }
+    }),
+    env
+  );
+  assert.equal(threads.status, 201);
+  assert.equal((await threads.json()).item.platform, 'threads');
+
+  const bad = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: { text: '沒有連結' }
+    }),
+    env
+  );
+  assert.equal(bad.status, 400);
+});
+
+test('worker: update and delete round-trip', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = makeEnv();
+  const token = 'test-token-123';
+
+  const created = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: {
+        url: 'https://www.threads.com/@a/post/POST1',
+        source: 'ios-shortcut'
+      }
+    }),
+    env
+  );
+  const { item } = await created.json();
+
+  const updated = await handleRequest(
+    req('PUT', `/items/${item.id}`, {
+      token,
+      body: { title: '研究標題', tags: ['研究', '產業'], status: '研究中' }
+    }),
+    env
+  );
+  assert.equal(updated.status, 200);
+  const updatedItem = (await updated.json()).item;
+  assert.equal(updatedItem.title, '研究標題');
+  assert.deepEqual(updatedItem.tags, ['研究', '產業']);
+  assert.equal(updatedItem.status, '研究中');
+
+  const list = await handleRequest(req('GET', '/items', { token }), env);
+  assert.equal((await list.json()).items.length, 1);
+
+  const deleted = await handleRequest(
+    req('DELETE', `/items/${item.id}`, { token }),
+    env
+  );
+  assert.equal(deleted.status, 200);
+  const missing = await handleRequest(
+    req('DELETE', `/items/${item.id}`, { token }),
+    env
+  );
+  assert.equal(missing.status, 404);
+});
+
+test('worker: CORS preflight is answered', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = makeEnv();
+  const res = await handleRequest(
+    new Request('https://vault.example.workers.dev/items', {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://example.github.io' }
+    }),
+    env
+  );
+  assert.equal(res.status, 204);
+  assert.equal(res.headers.get('Access-Control-Allow-Origin'), '*');
+});
+
+/* ---------- media resolve (metadata for 補齊主旨) ---------- */
+
+const MEDIA_HTML = `<!doctype html><html><head>
+<meta property="og:image" content="https://scontent.cdninstagram.com/v/og-cover.jpg?stp=dst-jpg&amp;oh=abc">
+<meta property="og:video" content="https://scontent.cdninstagram.com/v/og-video.mp4?oh=def">
+</head><body>
+<script type="application/json">{"media":{
+"image_versions2":{"candidates":[
+ {"width":320,"height":320,"url":"https:\\/\\/scontent.cdninstagram.com\\/v\\/photo1.jpg?stp=small\\u0026oh=1"},
+ {"width":1080,"height":1080,"url":"https:\\/\\/scontent.cdninstagram.com\\/v\\/photo1.jpg?stp=big\\u0026oh=2"}]},
+"display_url":"https:\\/\\/scontent.cdninstagram.com\\/v\\/photo1.jpg?stp=display",
+"carousel":[{"image_versions2":{"candidates":[
+ {"width":750,"height":750,"url":"https://scontent-ord5-1.cdninstagram.com/v/photo2.jpg?oh=3"}]}}],
+"video_versions":[
+ {"type":101,"width":480,"height":854,"url":"https://scontent.cdninstagram.com/v/clip.mp4?oh=small"},
+ {"type":102,"width":720,"height":1280,"url":"https://scontent.cdninstagram.com/v/clip.mp4?oh=big"}],
+"evil":{"image_versions2":{"candidates":[
+ {"width":9999,"height":9999,"url":"https://evil.example.com/steal.jpg"}]}}
+}}</script>
+</body></html>`;
+
+test('worker media: extraction prefers structured JSON, highest res, dedupes', async () => {
+  const { extractMediaFromHtml } = await loadWorker();
+  const media = extractMediaFromHtml(MEDIA_HTML);
+  const urls = media.map((m) => m.url);
+  // photo1 (1080 candidate, display_url dup removed), photo2, clip (720).
+  assert.equal(media.length, 3);
+  assert.ok(urls.some((u) => u.includes('photo1.jpg?stp=big&oh=2')));
+  assert.ok(urls.some((u) => u.includes('photo2.jpg')));
+  const video = media.find((m) => m.type === 'video');
+  assert.ok(video.url.includes('clip.mp4?oh=big'));
+  assert.equal(video.width, 720);
+  // og tags are fallback only; evil non-CDN host is filtered out.
+  assert.ok(!urls.some((u) => u.includes('og-cover')));
+  assert.ok(!urls.some((u) => u.includes('evil.example.com')));
+});
+
+test('worker media: og fallback when no embedded JSON', async () => {
+  const { extractMediaFromHtml } = await loadWorker();
+  const html =
+    '<meta property="og:image" content="https://scontent.fbcdn.net/v/pic.jpg?oh=1">' +
+    '<meta content="https://scontent.fbcdn.net/v/clip.mp4?oh=2" property="og:video">';
+  const media = extractMediaFromHtml(html);
+  assert.equal(media.length, 2);
+  assert.deepEqual(
+    media.map((m) => m.type).sort(),
+    ['image', 'video']
+  );
+  assert.deepEqual(extractMediaFromHtml('<html>純文字</html>'), []);
+});
+
+test('worker media: host allowlists block SSRF / open proxy', async () => {
+  const { isAllowedPostUrl, isAllowedMediaUrl } = await loadWorker();
+  assert.equal(isAllowedPostUrl('https://www.instagram.com/p/ABC/'), true);
+  assert.equal(isAllowedPostUrl('https://www.threads.com/@a/post/X'), true);
+  assert.equal(isAllowedPostUrl('https://threads.net/@a/post/X'), true);
+  assert.equal(isAllowedPostUrl('https://evil.example.com/p/ABC/'), false);
+  assert.equal(isAllowedPostUrl('https://instagram.com.evil.com/p/ABC/'), false);
+  assert.equal(isAllowedPostUrl('file:///etc/passwd'), false);
+
+  assert.equal(
+    isAllowedMediaUrl('https://scontent.cdninstagram.com/v/a.jpg'),
+    true
+  );
+  assert.equal(isAllowedMediaUrl('https://scontent-tpe1-1.fbcdn.net/v/a.mp4'), true);
+  assert.equal(isAllowedMediaUrl('https://evil.example.com/a.jpg'), false);
+  assert.equal(isAllowedMediaUrl('https://cdninstagram.com.evil.com/a.jpg'), false);
+  assert.equal(isAllowedMediaUrl('http://scontent.cdninstagram.com/a.jpg'), false);
+});
+
+test('worker media: resolve requires auth, caps batch, per-item failures', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = makeEnv();
+  const token = 'test-token-123';
+
+  const noAuth = await handleRequest(
+    req('POST', '/media/resolve', { body: { urls: ['https://instagram.com/p/A'] } }),
+    env
+  );
+  assert.equal(noAuth.status, 401);
+
+  const tooMany = await handleRequest(
+    req('POST', '/media/resolve', {
+      token,
+      body: { urls: Array.from({ length: 51 }, (_, i) => `https://instagram.com/p/${i}`) }
+    }),
+    env
+  );
+  assert.equal(tooMany.status, 400);
+
+  const fakeFetch = async (url) => {
+    if (String(url).includes('/p/GOOD')) {
+      return new Response(MEDIA_HTML, { status: 200 });
+    }
+    return new Response('not found', { status: 404 });
+  };
+  const res = await handleRequest(
+    req('POST', '/media/resolve', {
+      token,
+      body: {
+        urls: [
+          'https://www.instagram.com/p/GOOD/',
+          'https://www.threads.com/@a/post/GONE',
+          'https://evil.example.com/p/NOPE'
+        ]
+      }
+    }),
+    env,
+    fakeFetch
+  );
+  assert.equal(res.status, 200);
+  const { results } = await res.json();
+  assert.equal(results.length, 3);
+  assert.equal(results[0].ok, true);
+  assert.equal(results[0].media.length, 3);
+  assert.equal(results[1].ok, false);
+  assert.match(results[1].error, /404/);
+  assert.equal(results[2].ok, false);
+  assert.match(results[2].error, /只支援/);
+});
+
+/* ---------- auto 主旨 metadata ---------- */
+
+const IG_META_HTML = `<!doctype html><html><head>
+<meta property="og:title" content="coach.lin on Instagram">
+<meta property="og:description" content="1,234 likes, 56 comments - coach.lin on Instagram: &quot;深蹲膝蓋內夾？三個修正動作一次看懂
+第二段說明髖關節活動度的重要性，訓練前先做這組暖身。
+#健身 #深蹲 #教學&quot;">
+</head><body>
+<script type="application/json">{"media":{
+"owner":{"id":"42","username":"coach.lin"},
+"caption":{"text":"深蹲膝蓋內夾？三個修正動作一次看懂\n第二段說明髖關節活動度的重要性，訓練前先做這組暖身。\n#健身 #深蹲 #教學","created_at":1700000000}
+}}</script>
+</body></html>`;
+
+const THREADS_META_HTML = `<!doctype html><html><head>
+<meta property="og:title" content="阿哲 (@azhe.eats) on Threads">
+<meta property="og:description" content="台北拉麵地圖更新：這次整理了中山區五家深夜拉麵，湯頭濃淡和排隊時間都標好了。 #拉麵 #台北美食">
+</head><body></body></html>`;
+
+test('worker metadata: IG boilerplate stripped, caption title/summary/author', async () => {
+  const { extractMetadataFromHtml } = await loadWorker();
+  const meta = extractMetadataFromHtml(
+    IG_META_HTML,
+    'https://www.instagram.com/coach.lin/reel/ABC123/'
+  );
+  assert.equal(meta.author, 'coach.lin');
+  assert.equal(meta.title, '深蹲膝蓋內夾？三個修正動作一次看懂');
+  assert.match(meta.summary, /髖關節活動度/);
+  assert.ok(!meta.summary.includes('likes'));
+  assert.ok(!meta.summary.includes('#健身'));
+});
+
+test('worker metadata: Threads og description, boilerplate og:title rejected', async () => {
+  const { extractMetadataFromHtml } = await loadWorker();
+  const meta = extractMetadataFromHtml(
+    THREADS_META_HTML,
+    'https://www.threads.com/@azhe.eats/post/XYZ789'
+  );
+  assert.equal(meta.author, 'azhe.eats');
+  assert.match(meta.title, /^台北拉麵地圖更新/);
+  assert.ok(!meta.title.includes('on Threads'));
+  assert.ok(!meta.summary.includes('#拉麵'));
+});
+
+test('worker metadata: edge_media_to_caption and empty/login pages', async () => {
+  const { extractMetadataFromHtml } = await loadWorker();
+  const html =
+    '<script>{"edge_media_to_caption":{"edges":[{"node":' +
+    '{"text":"第一行是主旨\\n內文補充說明"}}]}}</script>';
+  const meta = extractMetadataFromHtml(html, 'https://instagram.com/p/ABC/');
+  assert.equal(meta.title, '第一行是主旨');
+  assert.match(meta.summary, /內文補充說明/);
+
+  assert.deepEqual(
+    extractMetadataFromHtml('<html><title>Instagram</title>登入</html>', ''),
+    { title: '', summary: '', author: '', caption: '' }
+  );
+});
+
+test('worker metadata: POST /items enriches in background, preserves provided', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = makeEnv();
+  const token = 'test-token-123';
+  const fakeFetch = async () => new Response(IG_META_HTML, { status: 200 });
+  const jobs = [];
+  const ctx = { waitUntil: (job) => jobs.push(job) };
+
+  const created = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: {
+        url: 'https://www.instagram.com/reel/ABC123/',
+        source: 'ios-shortcut'
+      }
+    }),
+    env,
+    fakeFetch,
+    ctx
+  );
+  assert.equal(created.status, 201);
+  await Promise.all(jobs);
+  const list = await handleRequest(req('GET', '/items', { token }), env);
+  const item = (await list.json()).items[0];
+  assert.equal(item.title, '深蹲膝蓋內夾？三個修正動作一次看懂');
+  assert.match(item.notes, /髖關節活動度/);
+  assert.equal(item.author, 'coach.lin');
+  assert.equal(item.fetchStatus, 'done');
+  assert.ok(item.aiSummary.length > 0);
+  assert.equal(env.DB.rows[0].title, item.title);
+
+  // Caller-provided title/notes/category are respected, no overwrite.
+  const provided = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: {
+        url: 'https://www.instagram.com/reel/DEF456/',
+        title: '我自己的標題',
+        notes: '我自己的筆記',
+        collection: '心理',
+        source: 'ios-shortcut'
+      }
+    }),
+    env,
+    fakeFetch,
+    ctx
+  );
+  assert.equal(provided.status, 201);
+  await Promise.all(jobs.splice(0));
+  const providedRow = env.DB.rows.find((r) => r.post_id === 'DEF456');
+  assert.equal(providedRow.title, '我自己的標題');
+  assert.equal(providedRow.notes, '我自己的筆記');
+  assert.equal(providedRow.collection, '心理');
+});
+
+test('worker metadata: save succeeds when enrichment fetch fails or is blocked', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = makeEnv();
+  const token = 'test-token-123';
+
+  const throwing = async () => {
+    throw new Error('blocked');
+  };
+  const created = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: { url: 'https://www.threads.com/@a/post/POST9', source: 'ios-shortcut' }
+    }),
+    env,
+    throwing
+  );
+  assert.equal(created.status, 201);
+  const item = (await created.json()).item;
+  assert.equal(item.title, '');
+  assert.equal(env.DB.rows.length, 1);
+
+  const loginWall = async () =>
+    new Response('<html>Log in to Instagram</html>', { status: 200 });
+  const created2 = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: { url: 'https://www.instagram.com/p/XYZ000/', source: 'ios-shortcut' }
+    }),
+    env,
+    loginWall
+  );
+  assert.equal(created2.status, 201);
+  assert.equal((await created2.json()).item.title, '');
+});
+
+test('worker metadata: resolve includes title/summary/author, even text-only', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = makeEnv();
+  const token = 'test-token-123';
+  const fakeFetch = async (url) =>
+    new Response(
+      String(url).includes('threads') ? THREADS_META_HTML : IG_META_HTML,
+      { status: 200 }
+    );
+  const res = await handleRequest(
+    req('POST', '/media/resolve', {
+      token,
+      body: {
+        urls: [
+          'https://www.instagram.com/reel/ABC123/',
+          'https://www.threads.com/@azhe.eats/post/XYZ789'
+        ]
+      }
+    }),
+    env,
+    fakeFetch
+  );
+  assert.equal(res.status, 200);
+  const { results } = await res.json();
+  assert.equal(results[0].title, '深蹲膝蓋內夾？三個修正動作一次看懂');
+  assert.equal(results[0].author, 'coach.lin');
+  // Threads fixture is text-only: no media, but 主旨 still returned.
+  assert.equal(results[1].ok, false);
+  assert.match(results[1].title, /^台北拉麵地圖更新/);
+  assert.equal(results[1].author, 'azhe.eats');
+});
+
+
+/* ---------- AI analysis / upload / reanalyze (v2) ---------- */
+
+function mockAi() {
+  const calls = [];
+  return {
+    calls,
+    async run(model, input) {
+      calls.push({ model, input });
+      if (model.includes('whisper')) {
+        return { text: '這家釜山燒肉店在西面，招牌是綜合豬肉拼盤，記得先訂位。' };
+      }
+      if (model.includes('vision')) {
+        return { response: '截圖文字：釜山西面燒肉 부산댁，營業時間 17:00-24:00，綜合豬肉拼盤。' };
+      }
+      return {
+        response: JSON.stringify({
+          title: '釜山西面燒肉',
+          summary: '釜山西面燒肉店介紹，招牌綜合豬肉拼盤，建議訂位。',
+          keyPoints: ['位在西面', '招牌綜合豬肉拼盤', '建議先訂位'],
+          category: '釜山'
+        })
+      };
+    }
+  };
+}
+
+const VIDEO_HTML = `<!doctype html><html><head>
+<meta property="og:image" content="https://scontent.cdninstagram.com/v/cover.jpg?oh=1">
+</head><body><script>{"media":{
+"owner":{"username":"busan.eats"},
+"caption":{"text":"釜山西面燒肉必吃，綜合豬肉拼盤超讚"},
+"image_versions2":{"candidates":[{"width":1080,"height":1080,"url":"https://scontent.cdninstagram.com/v/cover.jpg?oh=1"}]},
+"video_versions":[{"width":720,"height":1280,"url":"https://scontent.cdninstagram.com/v/clip.mp4?oh=2"}]
+}}</script></body></html>`;
+
+test('worker ai: background enrich transcribes video, summarizes, auto-categorizes', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = { ...makeEnv(), AI: mockAi() };
+  const token = 'test-token-123';
+  const fakeFetch = async (url) =>
+    String(url).includes('.mp4')
+      ? new Response(new Uint8Array([1, 2, 3, 4]), {
+          status: 200,
+          headers: { 'content-length': '4' }
+        })
+      : new Response(VIDEO_HTML, { status: 200 });
+  const jobs = [];
+  const ctx = { waitUntil: (job) => jobs.push(job) };
+
+  const created = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: { url: 'https://www.instagram.com/reel/BUSAN1/', source: 'ios-shortcut' }
+    }),
+    env,
+    fakeFetch,
+    ctx
+  );
+  assert.equal(created.status, 201);
+  await Promise.all(jobs);
+
+  const list = await handleRequest(req('GET', '/items', { token }), env);
+  const item = (await list.json()).items[0];
+  assert.equal(item.previewUrl, 'https://scontent.cdninstagram.com/v/cover.jpg?oh=1');
+  assert.equal(item.mediaType, 'video');
+  assert.match(item.transcript, /綜合豬肉拼盤/);
+  assert.match(item.aiSummary, /西面燒肉/);
+  assert.deepEqual(item.keyPoints, ['位在西面', '招牌綜合豬肉拼盤', '建議先訂位']);
+  assert.equal(item.collection, '釜山');
+  assert.equal(item.fetchStatus, 'done');
+  assert.equal(item.analysisStatus, 'done');
+  assert.ok(env.AI.calls.some((c) => c.model.includes('whisper')));
+});
+
+test('worker ai: restricted post is honestly marked failed, upload fallback analyzes screenshot', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = { ...makeEnv(), AI: mockAi() };
+  const token = 'test-token-123';
+  const loginWall = async () =>
+    new Response('<html>Log in to Instagram</html>', { status: 200 });
+  const jobs = [];
+  const ctx = { waitUntil: (job) => jobs.push(job) };
+
+  const created = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: { url: 'https://www.instagram.com/reel/SECRET1/', source: 'ios-shortcut' }
+    }),
+    env,
+    loginWall,
+    ctx
+  );
+  const { item } = await created.json();
+  await Promise.all(jobs);
+  let row = env.DB.rows[0];
+  assert.equal(row.fetch_status, 'failed');
+  assert.match(row.fetch_error, /受眾限制|登入/);
+
+  const form = new FormData();
+  form.set(
+    'file',
+    new File([new Uint8Array([137, 80, 78, 71])], 'shot.png', {
+      type: 'image/png'
+    })
+  );
+  const uploaded = await handleRequest(
+    new Request(`https://vault.example.workers.dev/items/${item.id}/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: form
+    }),
+    env,
+    loginWall,
+    ctx
+  );
+  assert.equal(uploaded.status, 200);
+  const uploadedItem = (await uploaded.json()).item;
+  assert.equal(uploadedItem.fetchStatus, 'uploaded');
+  assert.match(uploadedItem.aiSummary, /西面燒肉/);
+  assert.equal(uploadedItem.collection, '釜山');
+  assert.ok(uploadedItem.previewUrl.startsWith('data:image/png;base64,'));
+  row = env.DB.rows[0];
+  assert.equal(row.analysis_status, 'done');
+});
+
+test('worker ai: reanalyze endpoint and upload-new-item with video', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = { ...makeEnv(), AI: mockAi() };
+  const token = 'test-token-123';
+  const fakeFetch = async (url) =>
+    String(url).includes('.mp4')
+      ? new Response(new Uint8Array([9, 9, 9]), { status: 200 })
+      : new Response(VIDEO_HTML, { status: 200 });
+
+  const form = new FormData();
+  form.set('url', 'https://www.instagram.com/reel/UPLOAD1/');
+  form.set(
+    'file',
+    new File([new Uint8Array([1, 2, 3])], 'clip.mp4', { type: 'video/mp4' })
+  );
+  const uploaded = await handleRequest(
+    new Request('https://vault.example.workers.dev/upload', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: form
+    }),
+    env,
+    fakeFetch
+  );
+  assert.equal(uploaded.status, 201);
+  const item = (await uploaded.json()).item;
+  assert.match(item.transcript, /西面/);
+  assert.equal(item.collection, '釜山');
+
+  const reanalyzed = await handleRequest(
+    req('POST', `/items/${item.id}/reanalyze`, { token, body: {} }),
+    env,
+    fakeFetch
+  );
+  assert.equal(reanalyzed.status, 200);
+  assert.equal((await reanalyzed.json()).item.fetchStatus, 'done');
+
+  const missing = await handleRequest(
+    req('POST', '/items/nope/reanalyze', { token, body: {} }),
+    env,
+    fakeFetch
+  );
+  assert.equal(missing.status, 404);
+});
+
+test('worker ai: no AI binding degrades to extractive summary + keyword category', async () => {
+  const { analyzeText, classifyByKeywords, CATEGORIES } = await loadWorker();
+  assert.deepEqual(CATEGORIES, ['釜山', '心理', '美食', '料理', '程式']);
+  assert.equal(classifyByKeywords('釜山海雲台醬蟹餐廳'), '釜山');
+  const result = await analyzeText(
+    {},
+    { caption: '氣炸酒蒸蛤蜊的做法。先把蛤蜊吐沙，再放入氣炸鍋。調味簡單就好。' }
+  );
+  assert.equal(result.ai, false);
+  assert.match(result.summary, /蛤蜊/);
+  assert.equal(result.category, '料理');
+});
+
+test('worker media: og:image fills cover when structured media is video-only', async () => {
+  const { extractMediaFromHtml } = await loadWorker();
+  const html =
+    '<meta property="og:image" content="https://scontent.cdninstagram.com/v/cover.jpg?oh=1">' +
+    '<script>{"video_versions":[{"width":720,"height":1280,"url":"https://scontent.cdninstagram.com/v/clip.mp4?oh=2"}]}</script>';
+  const media = extractMediaFromHtml(html);
+  assert.equal(media.length, 2);
+  assert.ok(media.some((m) => m.type === 'image' && m.url.includes('cover.jpg')));
+  assert.ok(media.some((m) => m.type === 'video' && m.url.includes('clip.mp4')));
+});
