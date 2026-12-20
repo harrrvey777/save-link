@@ -751,6 +751,165 @@ export function extractMetadataFromHtml(html, url = '') {
   return { title, summary, author, caption: caption.slice(0, 6000) };
 }
 
+/*
+ * Embed-page fallback: when the main post page comes back as a shell
+ * (author only, no caption/media — common for anonymous datacenter-IP
+ * fetches), the public embed page often still carries the caption text
+ * and a preview image. Anonymous only; no account, no cookies.
+ */
+export function embedUrlForPost(rawUrl) {
+  const parsed = parsePostUrl(rawUrl || '');
+  if (!parsed.postId) return '';
+  if (parsed.platform === 'instagram') {
+    const kind = parsed.type === 'Reel' || parsed.type === '影片' ? 'reel' : 'p';
+    return `https://www.instagram.com/${kind}/${parsed.postId}/embed/captioned/`;
+  }
+  if (parsed.platform === 'threads' && parsed.author) {
+    return `https://www.threads.com/@${parsed.author}/post/${parsed.postId}/embed/`;
+  }
+  return '';
+}
+
+function stripHtmlTags(html) {
+  return decodeHtmlEntities(
+    String(html || '')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(p|div|li)>/gi, '\n')
+      .replace(/<[^>]+>/g, '')
+  )
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/*
+ * Parse an IG/Threads embed page: caption block + preview image.
+ * Pure function (fixture-testable).
+ */
+export function extractEmbedMetadata(html, url = '') {
+  const text = String(html || '');
+  const base = extractMetadataFromHtml(text, url);
+  let caption = base.caption;
+  let author = base.author;
+
+  if (!caption) {
+    // IG embed: <div class="Caption"><a class="CaptionUsername">user</a> text
+    //   <div class="CaptionComments">…</div></div>
+    const block = text.match(
+      /<div[^>]*class="[^"]*\bCaption\b[^"]*"[^>]*>([\s\S]*?)(?:<div[^>]*class="[^"]*CaptionComments|$)/i
+    );
+    if (block) {
+      let inner = block[1];
+      const userLink = inner.match(
+        /<a[^>]*class="[^"]*CaptionUsername[^"]*"[^>]*>([\s\S]*?)<\/a>/i
+      );
+      if (userLink) {
+        if (!author) author = cleanHandle(stripHtmlTags(userLink[1]));
+        inner = inner.replace(userLink[0], '');
+      }
+      caption = cleanCaptionText(stripHtmlTags(inner));
+    }
+  }
+  if (!caption) {
+    // Threads embed / generic: visible text containers.
+    const alt = text.match(
+      /<(?:div|span)[^>]*class="[^"]*(?:Caption|caption|post-text|PostText)[^"]*"[^>]*>([\s\S]*?)<\/(?:div|span)>/i
+    );
+    if (alt) caption = cleanCaptionText(stripHtmlTags(alt[1]));
+  }
+  caption = (caption || '').slice(0, 6000);
+
+  let previewUrl = '';
+  const img =
+    text.match(/<img[^>]*class="[^"]*EmbeddedMediaImage[^"]*"[^>]*\bsrc="([^"]+)"/i) ||
+    text.match(/<img[^>]*\bsrc="([^"]+)"[^>]*class="[^"]*EmbeddedMediaImage[^"]*"/i) ||
+    text.match(/<video[^>]*\bposter="([^"]+)"/i);
+  if (img) previewUrl = decodeHtmlEntities(img[1]).replace(/\\\//g, '/');
+  if (!previewUrl) {
+    const media = extractMediaFromHtml(text);
+    const image = media.find((m) => m.type === 'image');
+    if (image) previewUrl = image.url;
+  }
+  if (previewUrl && !isAllowedMediaUrl(previewUrl)) previewUrl = '';
+
+  const title = base.title || deriveTitle(caption);
+  const summary = caption
+    ? truncateText(caption.replace(/\s*\n\s*/g, ' '), 300)
+    : base.summary;
+  return { title, summary, author, caption, previewUrl };
+}
+
+async function fetchEmbedFallback(url, fetchImpl, timeoutMs = 10000) {
+  const embedUrl = embedUrlForPost(url);
+  if (!embedUrl) return null;
+  try {
+    const response = await fetchImpl(embedUrl, {
+      headers: {
+        'User-Agent': BROWSER_UA,
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8'
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if (!response.ok) return null;
+    const html = await response.text();
+    const meta = extractEmbedMetadata(html, url);
+    if (!meta.caption && !meta.previewUrl) return null;
+    return meta;
+  } catch {
+    return null;
+  }
+}
+
+/*
+ * Fetch a post's text/media: main page first, embed page as fallback
+ * when the caption or preview image is missing. Returns merged
+ * { ok, media, meta, loginWall, error } and never throws.
+ */
+export async function fetchPostContent(url, fetchImpl, timeoutMs = 15000) {
+  const emptyMeta = { title: '', summary: '', author: '', caption: '' };
+  const fetched = await fetchPostHtml(url, fetchImpl, timeoutMs);
+  let media = [];
+  let meta = { ...emptyMeta };
+  let loginWall = false;
+  let error = '';
+  if (fetched.ok) {
+    media = extractMediaFromHtml(fetched.html);
+    meta = extractMetadataFromHtml(fetched.html, url);
+    loginWall =
+      /accounts\/login|Log in to Instagram|登入.*Threads/i.test(fetched.html) &&
+      media.length === 0 &&
+      !meta.caption;
+  } else {
+    error = fetched.error;
+  }
+
+  const hasPreview = media.some((m) => m.type === 'image');
+  const rateLimited = /HTTP 429/.test(error);
+  if ((!meta.caption || !hasPreview) && !rateLimited) {
+    const embed = await fetchEmbedFallback(url, fetchImpl);
+    if (embed) {
+      if (!meta.caption && embed.caption) meta.caption = embed.caption;
+      if (!meta.title && embed.title) meta.title = embed.title;
+      if (!meta.summary && embed.summary) meta.summary = embed.summary;
+      if (!meta.author && embed.author) meta.author = embed.author;
+      if (!hasPreview && embed.previewUrl) {
+        media = [...media, { url: embed.previewUrl, type: 'image' }];
+      }
+      if (meta.caption || media.length) loginWall = false;
+    }
+  }
+
+  return {
+    ok: fetched.ok || Boolean(meta.caption || media.length),
+    media,
+    meta,
+    loginWall,
+    error
+  };
+}
+
 const CRAWLER_UA =
   'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)';
 const MOBILE_UA =
@@ -1082,24 +1241,18 @@ export async function enrichAndAnalyzeItem(env, id, fetchImpl = fetch, options =
   let media = [];
   let meta = { title: '', summary: '', author: '', caption: '' };
   if (isAllowedPostUrl(item.url)) {
-    const fetched = await fetchPostHtml(item.url, fetchImpl, 15000);
-    if (fetched.ok) {
-      media = extractMediaFromHtml(fetched.html);
-      meta = extractMetadataFromHtml(fetched.html, item.url);
-      const loginWall =
-        /accounts\/login|Log in to Instagram|登入.*Threads/i.test(fetched.html) &&
-        media.length === 0 &&
-        !meta.caption;
-      if (loginWall) {
-        fetchError = '平台要求登入或受眾限制，後端抓不到內容；可上傳截圖或影片分析';
-      } else if (media.length || meta.caption || meta.title) {
-        fetchStatus = 'done';
-      } else {
-        fetchStatus = 'partial';
-        fetchError = '抓到頁面但沒有可解析的文字或媒體（純文字格式或平台改版）';
-      }
+    const content = await fetchPostContent(item.url, fetchImpl, 15000);
+    media = content.media;
+    meta = content.meta;
+    if (content.loginWall && !meta.caption && media.length === 0) {
+      fetchError = '平台要求登入或受眾限制，後端抓不到內容；可上傳截圖或影片分析';
+    } else if (meta.caption || media.length) {
+      fetchStatus = 'done';
+    } else if (content.ok) {
+      fetchStatus = 'partial';
+      fetchError = '只抓到作者等基本資訊，貼文文字暫時抓不到；可重新分析或上傳截圖補齊';
     } else {
-      fetchError = fetched.error;
+      fetchError = content.error;
     }
   } else {
     fetchStatus = item.caption || item.transcript ? 'uploaded' : 'not_applicable';
