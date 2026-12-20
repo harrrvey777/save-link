@@ -885,3 +885,97 @@ test('worker: new pairing code invalidates the previous one', async () => {
   );
   assert.equal(newClaim.status, 200);
 });
+
+/* ---------- embed fallback / partial judgement ---------- */
+
+const IG_EMBED_HTML = `<!doctype html><html><body>
+<div class="EmbeddedMedia"><img class="EmbeddedMediaImage" src="https://scontent.cdninstagram.com/v/embed-cover.jpg?oh=9"></div>
+<div class="Caption"><a class="CaptionUsername" href="https://www.instagram.com/xian5280/">xian5280</a> 釜山海雲台必吃醬蟹，記得先訂位<br>第二行補充營業時間
+<div class="CaptionComments">View all 12 comments</div></div>
+</body></html>`;
+
+test('worker embed: URL building and caption/preview parsing', async () => {
+  const { embedUrlForPost, extractEmbedMetadata } = await loadWorker();
+  assert.equal(
+    embedUrlForPost('https://www.instagram.com/reel/ABC123/'),
+    'https://www.instagram.com/reel/ABC123/embed/captioned/'
+  );
+  assert.equal(
+    embedUrlForPost('https://www.instagram.com/xian5280/p/XYZ789/'),
+    'https://www.instagram.com/p/XYZ789/embed/captioned/'
+  );
+  assert.equal(
+    embedUrlForPost('https://www.threads.com/@azhe.eats/post/XYZ789'),
+    'https://www.threads.com/@azhe.eats/post/XYZ789/embed/'
+  );
+  assert.equal(embedUrlForPost('https://example.com/p/ABC/'), '');
+
+  const meta = extractEmbedMetadata(
+    IG_EMBED_HTML,
+    'https://www.instagram.com/reel/ABC123/'
+  );
+  assert.equal(meta.author, 'xian5280');
+  assert.match(meta.caption, /釜山海雲台必吃醬蟹/);
+  assert.match(meta.caption, /第二行補充/);
+  assert.ok(!meta.caption.includes('View all'));
+  assert.equal(
+    meta.previewUrl,
+    'https://scontent.cdninstagram.com/v/embed-cover.jpg?oh=9'
+  );
+});
+
+test('worker embed: shell main page falls back to embed caption, status done', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = makeEnv();
+  const token = 'test-token-123';
+  const shell =
+    '<html><head><title>xian5280 on Instagram</title></head><body></body></html>';
+  const fakeFetch = async (url) =>
+    new Response(String(url).includes('/embed/') ? IG_EMBED_HTML : shell, {
+      status: 200
+    });
+  const jobs = [];
+  const ctx = { waitUntil: (job) => jobs.push(job) };
+  const created = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: { url: 'https://www.instagram.com/reel/ABC123/', source: 'ios-shortcut' }
+    }),
+    env,
+    fakeFetch,
+    ctx
+  );
+  assert.equal(created.status, 201);
+  await Promise.all(jobs);
+  const row = env.DB.rows[0];
+  assert.equal(row.fetch_status, 'done');
+  assert.match(row.caption, /釜山海雲台必吃醬蟹/);
+  assert.equal(row.author, 'xian5280');
+  assert.match(row.preview_url, /embed-cover\.jpg/);
+});
+
+test('worker embed: still nothing anywhere stays partial, not done', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = makeEnv();
+  const token = 'test-token-123';
+  const shell =
+    '<html><head><title>xian5280 on Instagram</title></head><body></body></html>';
+  const fakeFetch = async () => new Response(shell, { status: 200 });
+  const jobs = [];
+  const ctx = { waitUntil: (job) => jobs.push(job) };
+  const created = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: { url: 'https://www.instagram.com/reel/ABC123/', source: 'ios-shortcut' }
+    }),
+    env,
+    fakeFetch,
+    ctx
+  );
+  assert.equal(created.status, 201);
+  await Promise.all(jobs);
+  const row = env.DB.rows[0];
+  assert.equal(row.fetch_status, 'partial');
+  assert.equal(row.caption, '');
+  assert.match(row.fetch_error, /重新分析|上傳截圖/);
+});

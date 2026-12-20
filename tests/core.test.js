@@ -459,3 +459,29 @@ test('normalizePairCode tolerates case, spaces and hyphens', () => {
   assert.equal(Core.normalizePairCode(''), '');
   assert.equal(Core.normalizePairCode(null), '');
 });
+
+test('fetchStatusBadge: partial shows no badge, actionable states stay', () => {
+  assert.equal(Core.fetchStatusBadge({ fetchStatus: 'partial' }), '');
+  assert.equal(Core.fetchStatusBadge({ fetchStatus: 'done' }), '');
+  assert.equal(Core.fetchStatusBadge({ fetchStatus: 'failed' }), '未抓取');
+  assert.equal(Core.fetchStatusBadge({ fetchStatus: 'fetching' }), '分析中');
+  assert.equal(
+    Core.fetchStatusBadge({ fetchStatus: 'done', analysisStatus: 'analyzing' }),
+    '分析中'
+  );
+  assert.equal(Core.fetchStatusBadge({ fetchStatus: 'pending' }), '待抓取');
+  assert.equal(Core.fetchStatusBadge(null), '');
+});
+
+test('cardText: summary first, then caption, then notes, truncated', () => {
+  assert.equal(
+    Core.cardText({ aiSummary: '摘要文字', caption: '原文文字' }),
+    '摘要文字'
+  );
+  assert.equal(Core.cardText({ caption: '只有原文\n第二行' }), '只有原文 第二行');
+  assert.equal(Core.cardText({ notes: '我的筆記' }), '我的筆記');
+  assert.equal(Core.cardText({}), '');
+  const long = Core.cardText({ caption: '字'.repeat(300) }, 50);
+  assert.equal(long.length, 51);
+  assert.ok(long.endsWith('…'));
+});
