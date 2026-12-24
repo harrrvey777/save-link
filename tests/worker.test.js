@@ -1766,3 +1766,88 @@ test('worker collection choice: enrich/AI never overwrites user-picked category'
   await Promise.all(jobs);
   assert.equal(env.DB.rows[0].collection, '理財');
 });
+
+test('worker stale: null enrich_started_at falls back to created_at', async () => {
+  const { isStaleEnrichRow } = await loadWorker();
+  const old = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  assert.equal(
+    isStaleEnrichRow({
+      fetch_status: 'fetching',
+      analysis_status: 'analyzing',
+      enrich_started_at: '',
+      updated_at: '',
+      created_at: old
+    }),
+    true
+  );
+  assert.equal(
+    isStaleEnrichRow({
+      fetch_status: 'done',
+      analysis_status: 'done',
+      enrich_started_at: '',
+      updated_at: '',
+      created_at: old
+    }),
+    false
+  );
+});
+
+test('worker session-first: sufficient session page skips anonymous probing', async () => {
+  const { fetchPostContent } = await loadWorker();
+  const html =
+    '<html><head><meta property="og:description" content="作者 on Threads: 完整文字內容在這裡">' +
+    '<script>{"carousel_media":[' +
+    '{"image_versions2":{"candidates":[{"width":1080,"height":1080,"url":"https://scontent.cdninstagram.com/v/one.jpg"}]}},' +
+    '{"image_versions2":{"candidates":[{"width":1080,"height":1080,"url":"https://scontent.cdninstagram.com/v/two.jpg"}]}}' +
+    ']}</script></head><body></body></html>';
+  const calls = [];
+  const fakeFetch = async (url, init = {}) => {
+    calls.push((init.headers && init.headers.Cookie) || '');
+    return new Response(html, { status: 200 });
+  };
+  const content = await fetchPostContent(
+    'https://www.threads.com/@someone/post/ABC123',
+    fakeFetch,
+    10000,
+    SESSION_COOKIE
+  );
+  assert.ok(content.meta.caption.includes('完整文字'));
+  assert.ok(content.media.length >= 2);
+  // Exactly one request, and it carried the session cookie: no slow
+  // anonymous multi-UA probing that got background jobs killed.
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0], SESSION_COOKIE);
+});
+
+test('worker repair-stale endpoint: synchronous repair settles stuck rows', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = makeEnv();
+  const token = 'test-token-123';
+  const created = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: { url: 'https://www.instagram.com/p/STUCK9/', skipEnrich: true }
+    }),
+    env
+  );
+  const { item } = await created.json();
+  const row = env.DB.rows.find((r) => r.id === item.id);
+  const old = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  row.fetch_status = 'fetching';
+  row.analysis_status = 'analyzing';
+  row.enrich_started_at = '';
+  row.updated_at = '';
+  row.created_at = old;
+  const fakeFetch = async () =>
+    new Response(MEDIA_HTML, { status: 200, headers: { 'Content-Type': 'text/html' } });
+  const res = await handleRequest(
+    req('POST', '/items/repair-stale', { token }),
+    env,
+    fakeFetch
+  );
+  assert.equal(res.status, 200);
+  assert.deepEqual((await res.json()).repaired, [item.id]);
+  // Settled by the time the response returned — no background wait.
+  assert.equal(row.fetch_status, 'done');
+  assert.notEqual(row.analysis_status, 'analyzing');
+});
