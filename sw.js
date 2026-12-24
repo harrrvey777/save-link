@@ -5,7 +5,7 @@
  * Only the app shell is cached — user data lives in localStorage and is
  * never touched here.
  */
-var CACHE_NAME = 'saved-post-vault-v14';
+var CACHE_NAME = 'saved-post-vault-v15';
 var APP_SHELL = [
   './',
   './index.html',
