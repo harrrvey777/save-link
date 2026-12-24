@@ -1655,3 +1655,114 @@ test('worker media: same pathname on different CDN hosts dedupes', async () => {
   );
   assert.equal(merged.length, 1);
 });
+
+test('worker collection choice: shortcut picker sentinels store empty, custom kept', async () => {
+  const { handleRequest, normalizeCollectionChoice } = await loadWorker();
+  assert.equal(normalizeCollectionChoice('AI自動分類'), '');
+  assert.equal(normalizeCollectionChoice('自動分類'), '');
+  assert.equal(normalizeCollectionChoice('未分類'), '');
+  assert.equal(normalizeCollectionChoice(''), '');
+  assert.equal(normalizeCollectionChoice('  '), '');
+  assert.equal(normalizeCollectionChoice(undefined), '');
+  assert.equal(normalizeCollectionChoice(' Code '), 'Code');
+  assert.equal(normalizeCollectionChoice('eyes'), 'eyes');
+  assert.equal(normalizeCollectionChoice('理財'), '理財');
+
+  const env = makeEnv();
+  const token = 'test-token-123';
+  const cases = [
+    ['PICK1', 'AI自動分類', ''],
+    ['PICK2', '自動分類', ''],
+    ['PICK3', '未分類', ''],
+    ['PICK4', '', ''],
+    ['PICK5', 'Code', 'Code'],
+    ['PICK6', '理財', '理財']
+  ];
+  for (const [postId, choice, expected] of cases) {
+    const res = await handleRequest(
+      req('POST', '/items', {
+        token,
+        body: {
+          url: `https://www.threads.com/@a/post/${postId}`,
+          collection: choice,
+          skipEnrich: true
+        }
+      }),
+      env
+    );
+    assert.equal(res.status, 201);
+    assert.equal((await res.json()).item.collection, expected);
+    assert.equal(
+      env.DB.rows.find((r) => r.post_id === postId).collection,
+      expected
+    );
+  }
+});
+
+test('worker collection choice: duplicate fills blank only, never overwrites', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = makeEnv();
+  const token = 'test-token-123';
+  const url = 'https://www.threads.com/@a/post/DUPCAT1';
+
+  // First save: sentinel -> empty (AI may classify later).
+  const first = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: { url, collection: 'AI自動分類', skipEnrich: true }
+    }),
+    env
+  );
+  assert.equal((await first.json()).item.collection, '');
+
+  // Re-share picking a custom category fills the blank.
+  const second = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: { url, collection: 'eyes', skipEnrich: true }
+    }),
+    env
+  );
+  const secondBody = await second.json();
+  assert.equal(secondBody.duplicate, true);
+  assert.equal(secondBody.item.collection, 'eyes');
+
+  // Re-share picking another category must not overwrite the stored one.
+  const third = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: { url, collection: '理財', skipEnrich: true }
+    }),
+    env
+  );
+  assert.equal((await third.json()).item.collection, 'eyes');
+  assert.equal(env.DB.rows.length, 1);
+  assert.equal(env.DB.rows[0].collection, 'eyes');
+});
+
+test('worker collection choice: enrich/AI never overwrites user-picked category', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = makeEnv();
+  const token = 'test-token-123';
+  // IG_META_HTML caption is about squat form; keyword/AI classify would
+  // not pick 理財, so the stored category proves the user's choice wins.
+  const fakeFetch = async () => new Response(IG_META_HTML, { status: 200 });
+  const jobs = [];
+  const ctx = { waitUntil: (job) => jobs.push(job) };
+  const created = await handleRequest(
+    req('POST', '/items', {
+      token,
+      body: {
+        url: 'https://www.instagram.com/reel/PICKCAT1/',
+        collection: '理財',
+        source: 'ios-shortcut'
+      }
+    }),
+    env,
+    fakeFetch,
+    ctx
+  );
+  assert.equal(created.status, 201);
+  await Promise.all(jobs);
+  assert.equal(env.DB.rows[0].collection, '理財');
+});
