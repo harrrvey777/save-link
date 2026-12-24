@@ -1207,32 +1207,53 @@ export async function fetchPostContent(
   sessionCookie = ''
 ) {
   const emptyMeta = { title: '', summary: '', author: '', caption: '' };
-  const fetched = await fetchPostHtml(url, fetchImpl, timeoutMs);
   let media = [];
   let meta = { ...emptyMeta };
   let loginWall = false;
   let error = '';
   let sessionError = '';
+  const imageCount = () => media.filter((m) => m.type === 'image').length;
+  const hasVideo = () => media.some((m) => m.type === 'video');
+  // Enough to settle: caption plus (video or >1 image). A single image
+  // may be an og-only shell hiding a carousel, so keep looking then.
+  const sufficient = () =>
+    Boolean(meta.caption) && (hasVideo() || imageCount() > 1);
+  const mergeMeta = (incoming) => {
+    if (!incoming) return;
+    for (const key of ['caption', 'title', 'summary', 'author']) {
+      if (!meta[key] && incoming[key]) meta[key] = incoming[key];
+    }
+  };
+
+  // Session first when configured: the logged-in page is one fast
+  // request (~1-3s), while anonymous multi-UA + embed probing takes
+  // tens of seconds and background waitUntil jobs get killed before
+  // they can settle (the stuck 分析逾時 items).
+  const cookie = normalizeSessionCookie(sessionCookie);
+  if (cookie) {
+    const session = await fetchWithSession(url, fetchImpl, timeoutMs, cookie);
+    mergeMeta(session.meta);
+    if (session.media.length) media = mergeMedia(media, session.media);
+    if (session.sessionError) sessionError = session.sessionError;
+    if (meta.caption && media.length) {
+      return { ok: true, media, meta, loginWall: false, error: '', sessionError: '' };
+    }
+  }
+
+  const fetched = await fetchPostHtml(url, fetchImpl, timeoutMs);
   if (fetched.ok) {
-    media = extractMediaFromHtml(fetched.html);
-    meta = extractMetadataFromHtml(fetched.html, url);
+    media = mergeMedia(media, extractMediaFromHtml(fetched.html));
+    mergeMeta(extractMetadataFromHtml(fetched.html, url));
     loginWall =
       isLoginWallHtml(fetched.html) && media.length === 0 && !meta.caption;
   } else {
     error = fetched.error;
   }
-
-  const imageCount = () => media.filter((m) => m.type === 'image').length;
   const rateLimited = /HTTP 429/.test(error);
-  // A shell/og-only page yields at most one image even for a carousel
-  // post, so "caption present but <=1 image" still needs the fallbacks.
-  if ((!meta.caption || imageCount() <= 1) && !rateLimited) {
+  if (!sufficient() && !rateLimited) {
     const embed = await fetchEmbedFallback(url, fetchImpl);
     if (embed) {
-      if (!meta.caption && embed.caption) meta.caption = embed.caption;
-      if (!meta.title && embed.title) meta.title = embed.title;
-      if (!meta.summary && embed.summary) meta.summary = embed.summary;
-      if (!meta.author && embed.author) meta.author = embed.author;
+      mergeMeta(embed);
       media = mergeMedia(
         media,
         mergeMedia(
@@ -1240,31 +1261,13 @@ export async function fetchPostContent(
           embed.previewUrl ? [{ url: embed.previewUrl, type: 'image' }] : []
         )
       );
-      if (meta.caption || media.length) loginWall = false;
     }
   }
-
-  const cookie = normalizeSessionCookie(sessionCookie);
-  if (cookie && (!meta.caption || imageCount() <= 1) && !rateLimited) {
-    const session = await fetchWithSession(url, fetchImpl, timeoutMs, cookie);
-    if (session.meta) {
-      if (!meta.caption && session.meta.caption)
-        meta.caption = session.meta.caption;
-      if (!meta.title && session.meta.title) meta.title = session.meta.title;
-      if (!meta.summary && session.meta.summary)
-        meta.summary = session.meta.summary;
-      if (!meta.author && session.meta.author)
-        meta.author = session.meta.author;
-    }
-    if (session.media.length) media = mergeMedia(media, session.media);
-    if (meta.caption || media.length) {
-      loginWall = false;
-      error = '';
-    } else if (session.sessionError) {
-      sessionError = session.sessionError;
-    }
+  if (meta.caption || media.length) {
+    loginWall = false;
+    error = '';
+    sessionError = '';
   }
-
   return {
     ok: fetched.ok || Boolean(meta.caption || media.length),
     media,
@@ -1316,41 +1319,43 @@ function htmlUsefulness(html) {
 
 async function fetchPostHtml(url, fetchImpl, timeoutMs = 15000) {
   const clean = cleanPostUrl(url);
-  const attempts = [
-    { target: clean, ua: CRAWLER_UA },
-    { target: clean, ua: BROWSER_UA },
-    { target: clean, ua: MOBILE_UA }
-  ];
-  let best = null;
-  let lastError = '連不上貼文頁面（逾時或網路錯誤）';
-  for (const attempt of attempts) {
-    let response;
-    try {
-      response = await fetchImpl(attempt.target, {
-        headers: {
-          'User-Agent': attempt.ua,
-          Accept:
-            'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8'
-        },
-        redirect: 'follow',
-        signal: AbortSignal.timeout(timeoutMs)
-      });
-    } catch {
-      continue;
-    }
-    if (!response.ok) {
-      lastError = `貼文頁面回傳 HTTP ${response.status}（可能已被刪除或平台擋下）`;
-      if (response.status === 429) break; // rate-limited: don't retry other UAs
-      continue;
-    }
-    const html = await response.text();
-    const score = htmlUsefulness(html);
-    if (!best || score > best.score) best = { html, score };
-    if (score >= 8) break; // caption + media markers: good enough
-  }
-  if (!best) return { ok: false, html: '', error: lastError };
-  return { ok: true, html: best.html, error: '' };
+  const uas = [CRAWLER_UA, BROWSER_UA, MOBILE_UA];
+  // Parallel, not sequential: three slow shell responses in series
+  // burned ~36s and background enrich jobs were killed mid-flight.
+  const attempts = await Promise.all(
+    uas.map(async (ua) => {
+      try {
+        const response = await fetchImpl(clean, {
+          headers: {
+            'User-Agent': ua,
+            Accept:
+              'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8'
+          },
+          redirect: 'follow',
+          signal: AbortSignal.timeout(timeoutMs)
+        });
+        if (!response.ok) return { ok: false, status: response.status };
+        const html = await response.text();
+        return { ok: true, html, score: htmlUsefulness(html) };
+      } catch {
+        return { ok: false, status: 0 };
+      }
+    })
+  );
+  const good = attempts.filter((a) => a.ok).sort((a, b) => b.score - a.score);
+  if (good.length) return { ok: true, html: good[0].html, error: '' };
+  const rateLimited = attempts.some((a) => a.status === 429);
+  const httpError = attempts.find((a) => a.status > 0);
+  return {
+    ok: false,
+    html: '',
+    error: rateLimited
+      ? '貼文頁面回傳 HTTP 429（可能已被刪除或平台擋下）'
+      : httpError
+        ? `貼文頁面回傳 HTTP ${httpError.status}（可能已被刪除或平台擋下）`
+        : '連不上貼文頁面（逾時或網路錯誤），可按重新分析再試一次'
+  };
 }
 
 /*
@@ -1613,7 +1618,9 @@ export function isStaleEnrichRow(row, nowMs = Date.now()) {
   if (!row) return false;
   if (row.fetch_status !== 'fetching' && row.analysis_status !== 'analyzing')
     return false;
-  const started = Date.parse(row.enrich_started_at || row.updated_at || '');
+  const started = Date.parse(
+    row.enrich_started_at || row.updated_at || row.created_at || ''
+  );
   if (!Number.isFinite(started)) return false;
   return nowMs - started > STALE_ENRICH_MS;
 }
@@ -1665,8 +1672,8 @@ async function enrichAndAnalyzeInner(env, id, item, fetchImpl, options) {
   let meta = { title: '', summary: '', author: '', caption: '' };
   if (isAllowedPostUrl(item.url)) {
     const content = await withTimeout(
-      fetchPostContent(item.url, fetchImpl, 12000, env.META_SESSION_COOKIE || ''),
-      45000,
+      fetchPostContent(item.url, fetchImpl, 10000, env.META_SESSION_COOKIE || ''),
+      25000,
       {
         ok: false,
         media: [],
@@ -1712,6 +1719,40 @@ async function enrichAndAnalyzeInner(env, id, item, fetchImpl, options) {
       ? 'image'
       : item.mediaType || (meta.caption ? 'text' : '');
   const caption = meta.caption || item.caption || '';
+  // Settle fetch results immediately: if the background job is killed
+  // during transcript/AI, content is saved and fetch_status is final
+  // instead of wedging in fetching/analyzing.
+  await updateItemColumns(env, id, {
+    author: item.author || meta.author || '',
+    preview_url: preview,
+    media_urls: JSON.stringify(
+      media.length
+        ? normalizeMediaUrls(mergeMedia(media, item.mediaUrls || []))
+        : item.mediaUrls || []
+    ),
+    caption,
+    media_type: mediaType,
+    fetch_status: fetchStatus,
+    fetch_error: fetchStatus === 'done' ? '' : fetchError,
+    // Extractive summary now, AI upgrades later: a killed background
+    // job still leaves a settled, readable item.
+    ...(item.aiSummary
+      ? { analysis_status: 'done' }
+      : caption
+        ? {
+            ai_summary: extractiveAnalysis(caption).summary,
+            key_points: JSON.stringify(extractiveAnalysis(caption).keyPoints),
+            analysis_status: 'partial',
+            ...(item.collection
+              ? {}
+              : extractiveAnalysis(caption).category
+                ? { collection: extractiveAnalysis(caption).category }
+                : {})
+          }
+        : { analysis_status: 'failed' }),
+    updated_at: new Date().toISOString()
+  }).catch(() => {});
+
   const preserveSummary = Boolean(item.aiSummary) && !options.force;
 
   let transcript = item.transcript || '';
@@ -1721,7 +1762,7 @@ async function enrichAndAnalyzeInner(env, id, item, fetchImpl, options) {
         const bytes = await downloadMediaBytes(video.url, fetchImpl);
         return bytes ? transcribeBytes(env, bytes) : '';
       })(),
-      40000,
+      15000,
       ''
     );
     if (heard) transcript = heard.slice(0, 30000);
@@ -1737,7 +1778,7 @@ async function enrichAndAnalyzeInner(env, id, item, fetchImpl, options) {
         transcript,
         extraText: item.notes
       }),
-      30000,
+      15000,
       null
     );
     if (!analysis) {
@@ -1877,7 +1918,7 @@ async function resolveMedia(request, env, fetchImpl = fetch) {
  * Re-enrich items stuck in fetching/analyzing (dead background job).
  * Bounded per call so a list/sync never triggers a fetch burst.
  */
-export async function repairStaleItems(env, fetchImpl = fetch, ctx = null, rows = null) {
+export async function repairStaleItems(env, fetchImpl = fetch, ctx = null, rows = null, options = {}) {
   let candidates = rows;
   if (!candidates) {
     const { results } = await env.DB.prepare(
@@ -1885,9 +1926,21 @@ export async function repairStaleItems(env, fetchImpl = fetch, ctx = null, rows 
     ).all();
     candidates = results || [];
   }
-  const stale = candidates.filter((row) => isStaleEnrichRow(row)).slice(0, 3);
-  for (const row of stale) {
-    scheduleEnrichment(env, row.id, fetchImpl, ctx, { force: true });
+  const stale = candidates
+    .filter((row) => isStaleEnrichRow(row))
+    .slice(0, options.limit || 3);
+  if (options.sync) {
+    // Awaited repair (POST /items/repair-stale): each item settles
+    // before responding, so the next list read shows final status.
+    for (const row of stale) {
+      await enrichAndAnalyzeItem(env, row.id, fetchImpl, {
+        force: true
+      }).catch(() => null);
+    }
+  } else {
+    for (const row of stale) {
+      scheduleEnrichment(env, row.id, fetchImpl, ctx, { force: true });
+    }
   }
   return stale.map((row) => row.id);
 }
@@ -1902,7 +1955,10 @@ async function listItems(env, fetchImpl = fetch, ctx = null) {
 }
 
 async function repairStale(request, env, fetchImpl, ctx) {
-  const repaired = await repairStaleItems(env, fetchImpl, ctx);
+  const repaired = await repairStaleItems(env, fetchImpl, ctx, null, {
+    sync: true,
+    limit: 6
+  });
   return json({ repaired });
 }
 
