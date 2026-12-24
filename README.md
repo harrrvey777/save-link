@@ -248,6 +248,26 @@ Bearer token 呼叫 `GET /session/check`（可加 `?url=<貼文連結>`）：
    貼文就在背景存進你的後端，只跳一則通知，不會離開 IG/Threads。
    回到本工具（任一裝置）就會看到它，狀態是「待看」，再補標籤／分類／回顧日期即可。
 
+#### 選配：分享時先選分類
+
+想在按收藏時先選分類，在辭典動作前加「**從選單選擇**」（Choose from Menu）
+或「**從列表選擇**」，選項放你的分類（固定五類＋自訂類別，如 `Code`、`eyes`、
+`理財`），再加一個「**AI自動分類**」選項；辭典多加一個文字項目：
+鍵 `collection`，值選選單結果。送出的 JSON 例如：
+
+```json
+{
+  "url": "https://www.threads.com/@author/post/XXXX",
+  "source": "ios-shortcut",
+  "collection": "理財"
+}
+```
+
+- `collection` 填分類名稱（含自訂類別）→ 直接存到該分類，AI 不會覆蓋。
+- `collection` 填 `AI自動分類`、`自動分類`、`未分類` 或不填 → 存為未分類，
+  由 AI 自動分類（分不出來就保持未分類）。
+- 同一篇重複收藏時：原收藏沒分類會補上這次選的；原已有分類不會被覆蓋。
+
 > ⚠️ Token 寫在捷徑裡，請勿把這個捷徑分享給別人；若 Token 外洩，
 > 重跑 `npx wrangler secret put API_TOKEN` 換一組新的，並更新 App 與捷徑裡的值。
 
