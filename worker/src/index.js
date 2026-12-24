@@ -42,6 +42,15 @@
 
 const STATUSES = ['待看', '研究中', '已整理', '封存'];
 export const CATEGORIES = ['釜山', '心理', '美食', '料理', '程式'];
+// Shortcut category-picker sentinel values: choosing one of these means
+// "no explicit category" — store empty so AI auto-classify can fill it
+// (or it stays uncategorized), never store the sentinel as a category.
+const AUTO_COLLECTION_CHOICES = new Set(['AI自動分類', '自動分類', '未分類']);
+export function normalizeCollectionChoice(value) {
+  const name = String(value ?? '').trim();
+  if (!name || AUTO_COLLECTION_CHOICES.has(name)) return '';
+  return name.slice(0, 50);
+}
 const TEXT_MODELS = [
   '@cf/qwen/qwen3.8-27b',
   '@cf/google/gemma-4-26b-a4b-it',
@@ -1954,8 +1963,9 @@ async function createItem(request, env, fetchImpl = fetch, ctx = null) {
     if (!existingItem.notes && body.notes) columns.notes = String(body.notes);
     if (!existingItem.author && body.author)
       columns.author = cleanHandle(String(body.author).split(/[\s（(]/)[0]);
-    if (!existingItem.collection && CATEGORIES.includes(body.collection))
-      columns.collection = body.collection;
+    const chosenCollection = normalizeCollectionChoice(body.collection);
+    if (!existingItem.collection && chosenCollection)
+      columns.collection = chosenCollection;
     if (!existingItem.previewUrl && provided.previewUrl)
       columns.preview_url = provided.previewUrl;
     if (!(existingItem.mediaUrls || []).length && provided.mediaUrls.length)
@@ -1994,7 +2004,7 @@ async function createItem(request, env, fetchImpl = fetch, ctx = null) {
     ),
     notes: String(body.notes || ''),
     tags: normalizeTags(body.tags || []),
-    collection: String(body.collection || ''),
+    collection: normalizeCollectionChoice(body.collection),
     status: STATUSES.includes(body.status) ? body.status : '待看',
     priority: PRIORITIES.includes(body.priority) ? body.priority : '中',
     reviewDate: /^\d{4}-\d{2}-\d{2}$/.test(body.reviewDate || '')
