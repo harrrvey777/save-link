@@ -476,16 +476,18 @@
   }
 
   function cardPreviewHtml(item, summary) {
+    // Every grid card gets the same fixed-ratio media area, image or not,
+    // so rows stay aligned instead of collapsing around text-only posts.
     var preview = item.previewUrl || Core.itemImages(item)[0] || '';
     if (preview) {
       return (
         '<img class="card-preview" src="' +
         escapeHtml(preview) +
         '" alt="" loading="lazy" referrerpolicy="no-referrer" ' +
-        'onerror="this.remove()" />'
+        'onerror="this.classList.add(\'card-preview-broken\');' +
+        'this.removeAttribute(\'src\')" />'
       );
     }
-    if (summary) return '';
     return (
       '<div class="card-preview card-preview-empty" aria-hidden="true"><span>' +
       escapeHtml(Core.PLATFORMS[item.platform] || '收藏') +
@@ -523,16 +525,18 @@
       '">';
     var title =
       '<span class="item-title">' + escapeHtml(displayTitle(item)) + '</span>';
-    var author = item.author
-      ? '<span class="item-author">@' + escapeHtml(item.author) + '</span>'
-      : '';
+    var author =
+      '<span class="item-author">' +
+      (item.author ? '@' + escapeHtml(item.author) : '&nbsp;') +
+      '</span>';
 
     if (mode === 'list') {
       var thumb = preview
         ? '<img class="card-thumb" src="' +
           escapeHtml(preview) +
           '" alt="" loading="lazy" referrerpolicy="no-referrer" ' +
-          'onerror="this.remove()" />'
+          'onerror="this.classList.add(\'card-thumb-broken\');' +
+          'this.removeAttribute(\'src\')" />'
         : '<span class="card-thumb card-thumb-empty" aria-hidden="true">' +
           escapeHtml(
             (Core.PLATFORMS[item.platform] || '收藏').slice(0, 1)

@@ -1125,3 +1125,206 @@ dialog h3 {
 }
 .detail-top-actions { margin-top: 0.7rem; }
 .detail-top-actions .btn { min-height: 42px; }
+
+/* ---------- consistent cards (2026-12-25 screenshot fix) ---------- */
+/* One structure for every card: fixed-ratio media area, one badge row,
+   2-line title, 1-line author, summary only where there is room.
+   Rows stretch so cards in a row share a height. */
+
+.item-list.view-photo,
+.item-list.view-mixed {
+  align-items: stretch;
+}
+.item-list.view-photo.size-small,
+.item-list.view-mixed.size-small { gap: 0.55rem; }
+.item-list.view-photo.size-medium,
+.item-list.view-mixed.size-medium { gap: 0.75rem; }
+
+.item-card {
+  height: 100%;
+  border-radius: 14px;
+  box-shadow: 0 1px 2px rgba(32, 28, 22, 0.04), 0 4px 14px rgba(32, 28, 22, 0.04);
+}
+:root[data-theme='dark'] .item-card { box-shadow: none; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .item-card { box-shadow: none; }
+}
+.item-card-photo .card-main,
+.item-card-mixed .card-main {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+/* media area: same ratio on every grid card, image or placeholder */
+.item-card-mixed .card-preview,
+.item-card-mixed .card-preview-empty {
+  aspect-ratio: 4 / 3;
+}
+.item-card-photo .card-preview,
+.item-card-photo .card-preview-empty {
+  aspect-ratio: 1 / 1;
+}
+.size-large .item-card-mixed .card-preview,
+.size-large .item-card-mixed .card-preview-empty {
+  aspect-ratio: 16 / 10;
+}
+.size-large .item-card-photo .card-preview,
+.size-large .item-card-photo .card-preview-empty {
+  aspect-ratio: 4 / 5;
+}
+.card-preview {
+  object-fit: cover;
+  object-position: center;
+  flex: none;
+}
+.card-preview-empty,
+.card-preview-broken {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(150deg, var(--surface-2), var(--accent-soft));
+  color: var(--faint);
+  font-family: inherit;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+.card-thumb-broken {
+  background: linear-gradient(150deg, var(--surface-2), var(--accent-soft));
+}
+
+/* info area: fixed rhythm, no wrapping badges, sans-serif throughout */
+.item-card-photo .card-body,
+.item-card-mixed .card-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  padding: 0.6rem 0.65rem 0.7rem;
+}
+.size-medium .item-card-photo .card-body,
+.size-medium .item-card-mixed .card-body { padding: 0.7rem 0.8rem 0.8rem; }
+.size-large .item-card-photo .card-body,
+.size-large .item-card-mixed .card-body { padding: 0.85rem 0.95rem 0.95rem; }
+
+.card-badges {
+  flex-wrap: nowrap;
+  overflow: hidden;
+  gap: 0.25rem;
+  margin-bottom: 0.4rem;
+  min-height: 1.15rem;
+}
+.badge {
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 0.68rem;
+  padding: 0.26rem 0.45rem;
+}
+.badge-category { max-width: 55%; }
+.size-small .badge { font-size: 0.64rem; padding: 0.24rem 0.4rem; }
+.size-large .badge { font-size: 0.74rem; }
+
+.item-card .item-title {
+  font-family: inherit;
+  font-weight: 650;
+  line-height: 1.35;
+  letter-spacing: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  min-height: calc(1.35em * 2);
+  font-size: 0.95rem;
+}
+.size-small .item-card .item-title { font-size: 0.84rem; }
+.size-large .item-card .item-title { font-size: 1.08rem; }
+.item-card-photo .item-title {
+  -webkit-line-clamp: 2;
+  min-height: calc(1.35em * 2);
+}
+
+.item-card .item-author {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.35;
+  min-height: 1.35em;
+  margin-top: 0.2rem;
+  font-size: 0.8rem;
+}
+.size-small .item-card .item-author { font-size: 0.72rem; }
+.size-large .item-card .item-author { font-size: 0.88rem; }
+
+.item-card .item-notes {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  line-height: 1.5;
+  margin-top: 0.3rem;
+  font-size: 0.84rem;
+}
+/* small grid + photo mode: no summary, title/author carry the card */
+.size-small .item-card-photo .item-notes,
+.size-small .item-card-mixed .item-notes,
+.item-card-photo .item-notes {
+  display: none;
+}
+.size-large .item-card .item-notes { font-size: 0.92rem; }
+
+/* list mode: fixed thumb, fixed text lines */
+.item-card-list .card-main {
+  align-items: center;
+  min-height: 76px;
+}
+.size-small .item-card-list .card-main { min-height: 60px; padding: 0.55rem 0.7rem; }
+.size-large .item-card-list .card-main { min-height: 112px; }
+.card-thumb { object-position: center; }
+.card-thumb-empty {
+  font-family: inherit;
+  font-size: 0.8rem;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+}
+.item-card-list .item-title {
+  min-height: 0;
+  -webkit-line-clamp: 1;
+  font-size: 0.95rem;
+}
+.size-small .item-card-list .item-title { font-size: 0.88rem; }
+.size-large .item-card-list .item-title {
+  -webkit-line-clamp: 2;
+  font-size: 1.05rem;
+}
+.item-card-list .item-notes {
+  -webkit-line-clamp: 2;
+  font-size: 0.84rem;
+}
+.size-small .item-card-list .item-notes { -webkit-line-clamp: 1; font-size: 0.8rem; }
+.size-large .item-card-list .item-notes { -webkit-line-clamp: 2; font-size: 0.9rem; }
+.item-card-list .item-author {
+  min-height: 0;
+  margin-top: 0;
+  font-size: 0.78rem;
+}
+.card-meta {
+  flex-wrap: nowrap;
+  overflow: hidden;
+  min-width: 0;
+}
+.card-meta .item-author {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.card-meta .card-badges {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin-bottom: 0;
+  min-height: 0;
+}
