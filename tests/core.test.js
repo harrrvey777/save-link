@@ -659,3 +659,58 @@ test('fetchStatusBadge: stale analyzing shows 分析逾時', () => {
     false
   );
 });
+
+test('stored images: normalize keeps img key, preview entry, merge wins', () => {
+  const key = 'a'.repeat(40);
+  const normalized = Core.normalizeMediaUrls([
+    { url: 'https://scontent.cdninstagram.com/v/1.jpg?oh=x', type: 'image', img: key },
+    { url: 'https://scontent.cdninstagram.com/v/2.mp4', type: 'video', img: key },
+    { url: 'https://scontent.cdninstagram.com/v/3.jpg', type: 'image', img: 'bogus' }
+  ]);
+  assert.equal(normalized[0].img, key);
+  assert.equal(normalized[1].img, undefined);
+  assert.equal(normalized[2].img, undefined);
+
+  // Preview URL with a different signed query still finds its stored key.
+  const item = {
+    previewUrl: 'https://scontent.cdninstagram.com/v/1.jpg?oh=other',
+    mediaUrls: normalized
+  };
+  assert.deepEqual(Core.itemPreviewEntry(item), {
+    url: item.previewUrl,
+    img: key
+  });
+  assert.deepEqual(
+    Core.itemPreviewEntry({ previewUrl: '', previewImg: key, mediaUrls: [] }),
+    { url: '', img: key }
+  );
+  assert.equal(Core.itemImageEntries(item)[0].img, key);
+
+  // After a backend backfill, remote stored keys replace a newer local
+  // copy that still points at expired CDN URLs.
+  const local = [{
+    id: '1',
+    url: 'https://www.instagram.com/alice/p/AAA111/',
+    title: 'local edit',
+    previewUrl: 'https://scontent.cdninstagram.com/v/1.jpg?oe=old',
+    mediaUrls: [{ url: 'https://scontent.cdninstagram.com/v/1.jpg?oe=old', type: 'image' }],
+    fetchStatus: 'done',
+    analysisStatus: 'done',
+    updatedAt: '2026-12-25T10:00:00.000Z'
+  }];
+  const remote = [{
+    id: '1',
+    url: 'https://www.instagram.com/alice/p/AAA111/',
+    title: 'remote',
+    previewUrl: 'https://scontent.cdninstagram.com/v/1.jpg?oe=old',
+    previewImg: key,
+    mediaUrls: [{ url: 'https://scontent.cdninstagram.com/v/1.jpg?oe=old', type: 'image', img: key }],
+    fetchStatus: 'done',
+    analysisStatus: 'done',
+    updatedAt: '2026-12-25T09:00:00.000Z'
+  }];
+  const merged = Core.mergeItems(local, remote).items[0];
+  assert.equal(merged.previewImg, key);
+  assert.equal(merged.mediaUrls[0].img, key);
+  assert.equal(merged.title, 'local edit');
+});

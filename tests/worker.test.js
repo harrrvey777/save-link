@@ -12,7 +12,8 @@ const COLUMNS = [
   'title', 'notes', 'tags', 'collection', 'status', 'priority',
   'review_date', 'source', 'created_at', 'updated_at', 'last_reviewed_at',
   'preview_url', 'ai_summary', 'key_points', 'transcript', 'caption',
-  'fetch_status', 'analysis_status', 'media_type', 'fetch_error', 'media_urls'
+  'fetch_status', 'analysis_status', 'media_type', 'fetch_error', 'media_urls',
+  'enrich_started_at', 'preview_img'
 ];
 
 function fakeD1() {
@@ -1923,4 +1924,221 @@ test('worker /img proxy: allowlist, method, headers, upstream validation', async
       }
     });
   assert.equal((await handleRequest(req('GET', path), env, bigFetch)).status, 502);
+});
+
+function fakeKV() {
+  const store = new Map();
+  return {
+    store,
+    async get(key) {
+      const entry = store.get(key);
+      return entry ? entry.value : null;
+    },
+    async put(key, value, options = {}) {
+      store.set(key, { value, metadata: options.metadata || null });
+    },
+    async list({ prefix = '', limit = 1000 } = {}) {
+      const keys = [...store.entries()]
+        .filter(([name]) => name.startsWith(prefix))
+        .slice(0, limit)
+        .map(([name, entry]) => ({ name, metadata: entry.metadata }));
+      return { keys, list_complete: true, cursor: undefined };
+    },
+    async getWithMetadata(key) {
+      const entry = store.get(key);
+      if (!entry) return { value: null, metadata: null };
+      return { value: entry.value, metadata: entry.metadata };
+    }
+  };
+}
+
+test('worker KV image store: store, dedupe, serve /img?id=, 404s', async () => {
+  const { handleRequest, storeItemImages, storedImageKeyFor } =
+    await loadWorker();
+  const env = { ...makeEnv(), IMAGES: fakeKV() };
+  const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 9, 9, 9]);
+  const imgUrl =
+    'https://scontent-tpe1-1.cdninstagram.com/v/t51/555_n.jpg?oh=abc&oe=123';
+  let fetches = 0;
+  const imgFetch = async () => {
+    fetches++;
+    return new Response(jpeg, {
+      status: 200,
+      headers: { 'Content-Type': 'image/jpeg' }
+    });
+  };
+
+  const result = await storeItemImages(
+    env,
+    {
+      previewUrl: imgUrl,
+      previewImg: '',
+      mediaUrls: [
+        { url: imgUrl, type: 'image' },
+        { url: 'https://scontent.cdninstagram.com/v/666.mp4', type: 'video' }
+      ]
+    },
+    imgFetch
+  );
+  const key = await storedImageKeyFor(imgUrl);
+  assert.match(key, /^[a-f0-9]{40}$/);
+  assert.equal(result.previewImg, key);
+  assert.equal(result.mediaUrls[0].img, key);
+  assert.equal(result.mediaUrls[1].img, undefined); // videos not stored
+  assert.equal(result.stored, 1);
+  assert.equal(fetches, 1);
+
+  // Same file again: KV hit, no second download.
+  const again = await storeItemImages(
+    env,
+    { previewUrl: imgUrl, previewImg: '', mediaUrls: [{ url: imgUrl, type: 'image' }] },
+    imgFetch
+  );
+  assert.equal(again.previewImg, key);
+  assert.equal(fetches, 1);
+
+  // Expired CDN URL (403) stores nothing and reports failure.
+  const expired = await storeItemImages(
+    env,
+    {
+      previewUrl: 'https://scontent.cdninstagram.com/v/t51/777_n.jpg?oe=old',
+      previewImg: '',
+      mediaUrls: []
+    },
+    async () => new Response('gone', { status: 403 })
+  );
+  assert.equal(expired.previewImg, '');
+  assert.equal(expired.failed, 1);
+
+  // Serve the stored copy without auth, immutable headers.
+  const served = await handleRequest(req('GET', '/img?id=' + key), env);
+  assert.equal(served.status, 200);
+  assert.equal(served.headers.get('Content-Type'), 'image/jpeg');
+  assert.match(served.headers.get('Cache-Control'), /immutable/);
+  assert.deepEqual(new Uint8Array(await served.arrayBuffer()), jpeg);
+
+  // Unknown / malformed ids 404; non-GET 405.
+  assert.equal(
+    (await handleRequest(req('GET', '/img?id=' + '0'.repeat(40)), env)).status,
+    404
+  );
+  assert.equal(
+    (await handleRequest(req('GET', '/img?id=../etc'), env)).status,
+    404
+  );
+  assert.equal(
+    (await handleRequest(req('POST', '/img?id=' + key), env)).status,
+    405
+  );
+});
+
+test('worker backfill-images: stores fresh, refetches expired preview', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = { ...makeEnv(), IMAGES: fakeKV() };
+  const token = 'test-token-123';
+  const jpeg = new Uint8Array([0xff, 0xd8, 1, 2, 3]);
+
+  // Item A: CDN URL still alive. Item B: expired URL, post re-fetch
+  // yields a fresh media URL via the session/anonymous page fetch.
+  for (const [author, code] of [['alice', 'AAA111'], ['bob', 'BBB222']]) {
+    await handleRequest(
+      req('POST', '/items', {
+        token,
+        body: { url: `https://www.instagram.com/${author}/p/${code}/` }
+      }),
+      env,
+      async () => { throw new Error('offline'); }
+    );
+  }
+  const [rowA, rowB] = env.DB.rows; // insertion order: alice, bob
+  const freshUrl = 'https://scontent.cdninstagram.com/v/t51/fresh_n.jpg?oh=x';
+  const expiredUrl = 'https://scontent.cdninstagram.com/v/t51/old_n.jpg?oe=1';
+  rowA.preview_url = freshUrl;
+  rowA.media_urls = JSON.stringify([{ url: freshUrl, type: 'image' }]);
+  rowB.preview_url = expiredUrl;
+  rowB.media_urls = JSON.stringify([{ url: expiredUrl, type: 'image' }]);
+
+  const postHtml =
+    '<html><head><meta property="og:image" content="' +
+    'https://scontent.cdninstagram.com/v/t51/refetched_n.jpg?oh=y' +
+    '"></head><body>caption</body></html>';
+  const fakeFetch = async (url) => {
+    const target = String(url);
+    if (target.includes('fresh_n.jpg') || target.includes('refetched_n.jpg')) {
+      return new Response(jpeg, {
+        status: 200,
+        headers: { 'Content-Type': 'image/jpeg' }
+      });
+    }
+    if (target.includes('old_n.jpg')) {
+      return new Response('expired', { status: 403 });
+    }
+    if (target.includes('instagram.com')) {
+      return new Response(postHtml, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' }
+      });
+    }
+    throw new Error('unexpected fetch ' + target);
+  };
+
+  const res = await handleRequest(
+    req('POST', '/items/backfill-images', { token, body: { limit: 2 } }),
+    env,
+    fakeFetch
+  );
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.processed, 2);
+  assert.equal(body.remaining, 0);
+  assert.ok(body.results.every((r) => r.previewStored));
+  assert.ok(body.results.some((r) => r.refetched));
+  assert.ok(body.usage.count >= 2);
+  assert.match(rowA.preview_img, /^[a-f0-9]{40}$/);
+  assert.match(rowB.preview_img, /^[a-f0-9]{40}$/);
+  assert.notEqual(rowA.preview_img, rowB.preview_img);
+
+  // Second run: nothing left to backfill.
+  const again = await handleRequest(
+    req('POST', '/items/backfill-images', { token, body: { limit: 2 } }),
+    env,
+    fakeFetch
+  );
+  const againBody = await again.json();
+  assert.equal(againBody.processed, 0);
+  assert.equal(againBody.remaining, 0);
+});
+
+test('worker KV image store: emg1 link-preview falls back to original', async () => {
+  const { storeItemImages, decodeExternalPreviewUrl } = await loadWorker();
+  const emg =
+    'https://external-iad6-1.xx.fbcdn.net/emg1/v/t13/6687424960554118086' +
+    '?url=https\\u00253A\\u00252F\\u00252Fexample.com\\u00252Fog-image.png&utld=x';
+  assert.equal(
+    decodeExternalPreviewUrl(emg),
+    'https://example.com/og-image.png'
+  );
+  assert.equal(
+    decodeExternalPreviewUrl('https://scontent.cdninstagram.com/v/1.jpg'),
+    ''
+  );
+  const env = { ...makeEnv(), IMAGES: fakeKV() };
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2]);
+  const fetchImpl = async (url) => {
+    if (String(url).includes('fbcdn.net')) {
+      return new Response('forbidden', { status: 403 });
+    }
+    assert.equal(String(url), 'https://example.com/og-image.png');
+    return new Response(png, {
+      status: 200,
+      headers: { 'Content-Type': 'image/png' }
+    });
+  };
+  const result = await storeItemImages(
+    env,
+    { previewUrl: emg, previewImg: '', mediaUrls: [{ url: emg, type: 'image' }] },
+    fetchImpl
+  );
+  assert.match(result.previewImg, /^[a-f0-9]{40}$/);
+  assert.equal(result.mediaUrls[0].img, result.previewImg);
 });
