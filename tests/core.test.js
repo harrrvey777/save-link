@@ -390,6 +390,85 @@ test('mergeItems adds new remote items and keeps newer copy', () => {
   assert.equal(merged.items.find((i) => i.id === '2').title, '產業串文');
 });
 
+test('mergeItems: backend settled state clears local stuck analyzing', () => {
+  // Local copy looks newer (local re-save bumped updatedAt) but is stuck
+  // in fetching/analyzing; backend already finished. The settled backend
+  // state and fetched content must win so 分析逾時 disappears after pull,
+  // while the user's local edits are preserved.
+  const local = [
+    {
+      id: '1',
+      url: 'https://threads.com/@lsyeh_chika.publishing/post/DhSzEShkbJR',
+      title: '',
+      notes: '本機備註',
+      collection: '心理',
+      caption: '',
+      previewUrl: '',
+      mediaUrls: [],
+      fetchStatus: 'fetching',
+      analysisStatus: 'analyzing',
+      enrichStartedAt: '2026-12-24T04:33:00Z',
+      createdAt: '2026-12-24T04:33:00Z',
+      updatedAt: '2026-12-25T02:00:00Z'
+    }
+  ];
+  const remote = [
+    {
+      ...local[0],
+      title: '後端標題',
+      notes: '',
+      collection: '',
+      caption: '抓到的貼文文字',
+      previewUrl: 'https://example.com/p.jpg',
+      mediaUrls: [{ url: 'https://example.com/p.jpg', type: 'image' }],
+      aiSummary: 'AI 摘要',
+      fetchStatus: 'done',
+      analysisStatus: 'partial',
+      fetchError: '',
+      updatedAt: '2026-12-24T16:51:00Z'
+    }
+  ];
+  const merged = Core.mergeItems(local, remote);
+  assert.equal(merged.updated, 1);
+  const item = merged.items[0];
+  assert.equal(item.fetchStatus, 'done');
+  assert.equal(item.analysisStatus, 'partial');
+  assert.equal(item.caption, '抓到的貼文文字');
+  assert.equal(item.previewUrl, 'https://example.com/p.jpg');
+  assert.equal(item.mediaUrls.length, 1);
+  assert.equal(item.notes, '本機備註');
+  assert.equal(item.collection, '心理');
+  assert.equal(
+    Core.fetchStatusBadge(item, Date.parse('2026-12-25T03:00:00Z')),
+    ''
+  );
+});
+
+test('mergeItems: settled local copy is not regressed by stale remote', () => {
+  const local = [
+    {
+      id: '1',
+      url: 'https://threads.com/@a/post/1',
+      caption: '完整文字',
+      fetchStatus: 'done',
+      analysisStatus: 'done',
+      updatedAt: '2026-12-25T02:00:00Z'
+    }
+  ];
+  const remote = [
+    {
+      ...local[0],
+      caption: '',
+      fetchStatus: 'fetching',
+      analysisStatus: 'analyzing',
+      updatedAt: '2026-12-24T02:00:00Z'
+    }
+  ];
+  const merged = Core.mergeItems(local, remote);
+  assert.equal(merged.items[0].fetchStatus, 'done');
+  assert.equal(merged.items[0].caption, '完整文字');
+});
+
 test('normalizeApiEndpoint strips trailing slash and /items', () => {
   assert.equal(
     Core.normalizeApiEndpoint('https://vault.example.workers.dev/'),
