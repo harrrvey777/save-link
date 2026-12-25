@@ -10,6 +10,11 @@
  *   GET    /health       -> { ok: true }            (no auth)
  *   GET    /img?u=<url>  -> Meta CDN image proxy + edge cache (no auth,
  *                           allowlisted hosts, image only, size capped)
+ *   GET    /img?id=<key> -> permanently stored image from KV (no auth;
+ *                           signed CDN URLs expire in days, KV copies
+ *                           do not). Enrichment downloads every post
+ *                           image into KV; media entries carry the key
+ *                           as `img`, the preview as `previewImg`.
  *   GET    /items        -> { items: [...] }        (auth)
  *   POST   /items        -> create, deduped by URL  (auth)
  *                           body: { url, source?, title?, text?, ... }
@@ -28,6 +33,10 @@
  *                                             summary, author, error }] }
  *   POST   /items/:id/reanalyze -> re-fetch + AI summary/category (auth)
  *   POST   /items/repair-stale  -> re-enrich stuck fetching/analyzing (auth)
+ *   POST   /items/backfill-images -> store missing images into KV,
+ *                           re-fetching posts whose CDN URLs expired
+ *                           (auth, few items per call; repeat until
+ *                           remaining=0)
  *   POST   /items/:id/upload    -> screenshot/video/audio fallback (auth,
  *                                  multipart form field: file)
  *   POST   /upload              -> same, creates/finds item from url field
@@ -78,7 +87,8 @@ const NEW_COLUMNS = {
   media_type: "TEXT NOT NULL DEFAULT ''",
   fetch_error: "TEXT NOT NULL DEFAULT ''",
   media_urls: "TEXT NOT NULL DEFAULT '[]'",
-  enrich_started_at: "TEXT NOT NULL DEFAULT ''"
+  enrich_started_at: "TEXT NOT NULL DEFAULT ''",
+  preview_img: "TEXT NOT NULL DEFAULT ''"
 };
 const schemaReadyByEnv = new WeakMap();
 export function ensureSchema(env) {
@@ -332,7 +342,13 @@ export function normalizeMediaUrls(input) {
     if (seen.has(key)) continue;
     seen.add(key);
     const type = entry && entry.type === 'video' ? 'video' : 'image';
-    out.push({ url: url.slice(0, 4000), type });
+    const stored = { url: url.slice(0, 4000), type };
+    // KV key of the permanently stored copy (images only; videos are
+    // too large for the free KV tier and stay URL-only).
+    if (type === 'image' && entry && isStoredImageKey(entry.img)) {
+      stored.img = entry.img;
+    }
+    out.push(stored);
     if (out.length >= 20) break;
   }
   return out;
@@ -359,6 +375,7 @@ function rowToItem(row) {
     lastReviewedAt: row.last_reviewed_at || '',
     source: row.source || '',
     previewUrl: row.preview_url || '',
+    previewImg: isStoredImageKey(row.preview_img) ? row.preview_img : '',
     mediaUrls: normalizeMediaUrls(row.media_urls),
     aiSummary: row.ai_summary || '',
     keyPoints: parseJsonArray(row.key_points),
@@ -536,6 +553,355 @@ export async function proxyImage(request, fetchImpl = fetch, ctx = null) {
   return response;
 }
 
+/*
+ * Permanent image storage in KV (binding IMAGES).
+ *
+ * Meta CDN URLs are signed and expire within days (the `oe` param);
+ * the edge-cache proxy only helps images fetched before expiry, so
+ * older saves lose their photos. Enrichment therefore downloads every
+ * post image into KV while the URL is fresh, keyed by a hash of the
+ * CDN pathname (the same file dedupes across posts and re-fetches).
+ * The frontend serves /img?id=<key> first and falls back to the proxy
+ * / original URL. Videos are not stored (free KV is 1GB total).
+ *
+ * Caps: one image <= 3MB; usage is tracked in a meta counter —
+ * past 850MB only previews are stored, past 950MB nothing new is
+ * stored (CDN fallback keeps working). Deleting an item leaves its
+ * KV copies behind: keys are content-addressed and may be shared.
+ */
+export const MAX_STORED_IMAGE_BYTES = 3 * 1024 * 1024;
+const KV_PREVIEW_ONLY_BYTES = 850 * 1024 * 1024;
+const KV_STOP_BYTES = 950 * 1024 * 1024;
+const STORED_IMAGE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
+
+export function isStoredImageKey(value) {
+  return typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+}
+
+export async function storedImageKeyFor(url) {
+  let seed = String(url || '');
+  try {
+    seed = new URL(seed).pathname;
+  } catch {
+    /* data URL: hash the whole string */
+  }
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(seed)
+  );
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('')
+    .slice(0, 40);
+}
+
+async function kvUsageBytes(env) {
+  try {
+    const raw = await env.IMAGES.get('meta:usage');
+    const parsed = raw ? JSON.parse(raw) : null;
+    return parsed && Number.isFinite(parsed.bytes) ? parsed.bytes : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function kvAddUsage(env, bytes, count) {
+  try {
+    const raw = await env.IMAGES.get('meta:usage');
+    const parsed = raw ? JSON.parse(raw) : { bytes: 0, count: 0 };
+    await env.IMAGES.put(
+      'meta:usage',
+      JSON.stringify({
+        bytes: (parsed.bytes || 0) + bytes,
+        count: (parsed.count || 0) + count
+      })
+    );
+  } catch {
+    /* counter is advisory; backfill recomputes it from list() */
+  }
+}
+
+/* Exact usage from KV list metadata; also refreshes the meta counter. */
+export async function kvImageUsage(env) {
+  if (!env.IMAGES) return { bytes: 0, count: 0 };
+  let bytes = 0;
+  let count = 0;
+  let cursor;
+  do {
+    const page = await env.IMAGES.list({
+      prefix: 'img:',
+      limit: 1000,
+      cursor
+    });
+    for (const key of page.keys) {
+      count += 1;
+      bytes += (key.metadata && key.metadata.size) || 0;
+    }
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+  await env.IMAGES.put('meta:usage', JSON.stringify({ bytes, count })).catch(
+    () => {}
+  );
+  return { bytes, count };
+}
+
+/*
+ * Download one CDN image into KV. Returns { key, bytes, existed } or
+ * null (expired URL, non-image, oversize, no KV binding, over cap).
+ */
+export async function storeImageBytes(env, key, bytes, contentType) {
+  if (!env.IMAGES || !isStoredImageKey(key)) return null;
+  if (!bytes || !bytes.byteLength || bytes.byteLength > MAX_STORED_IMAGE_BYTES)
+    return null;
+  if (!String(contentType || '').toLowerCase().startsWith('image/'))
+    return null;
+  await env.IMAGES.put('img:' + key, bytes, {
+    metadata: {
+      contentType,
+      size: bytes.byteLength,
+      storedAt: new Date().toISOString()
+    }
+  });
+  await kvAddUsage(env, bytes.byteLength, 1);
+  return { key, bytes: bytes.byteLength, existed: false };
+}
+
+/*
+ * External link-preview thumbnails (fbcdn /emg1/) embed the original
+ * image URL double-encoded in the `url` param, and the fbcdn copy
+ * itself 403s. Decode the original so it can be stored directly.
+ */
+export function decodeExternalPreviewUrl(url) {
+  try {
+    const parsed = new URL(url);
+    if (!parsed.pathname.startsWith('/emg1/')) return '';
+    let raw = (parsed.searchParams.get('url') || '').replace(
+      /\\u0025/gi,
+      '%'
+    );
+    for (let i = 0; i < 2; i++) {
+      try {
+        raw = decodeURIComponent(raw);
+      } catch {
+        break;
+      }
+    }
+    const original = new URL(raw);
+    return original.protocol === 'https:' ? original.toString() : '';
+  } catch {
+    return '';
+  }
+}
+
+async function downloadImageForStore(url, fetchImpl) {
+  let response;
+  try {
+    response = await fetchImpl(url, {
+      method: 'GET',
+      headers: {
+        'User-Agent': BROWSER_UA,
+        Accept: 'image/avif,image/webp,image/*,*/*;q=0.8',
+        Referer: 'https://www.instagram.com/'
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(IMG_FETCH_TIMEOUT_MS)
+    });
+  } catch {
+    return null;
+  }
+  const contentType = response.headers.get('Content-Type') || '';
+  if (!response.ok || !contentType.toLowerCase().startsWith('image/')) {
+    return null;
+  }
+  const declared = Number(response.headers.get('Content-Length') || 0);
+  if (declared > MAX_STORED_IMAGE_BYTES) return null;
+  const bytes = await response.arrayBuffer().catch(() => null);
+  if (!bytes || bytes.byteLength > MAX_STORED_IMAGE_BYTES) return null;
+  return { bytes, contentType };
+}
+
+export async function storeImageFromUrl(env, url, fetchImpl = fetch) {
+  if (!env.IMAGES || !isAllowedMediaUrl(url)) return null;
+  const key = await storedImageKeyFor(url);
+  // Already stored (same file from another post / earlier enrich)?
+  const existing = await env.IMAGES.list({
+    prefix: 'img:' + key,
+    limit: 1
+  }).catch(() => null);
+  if (existing && existing.keys.length) {
+    return {
+      key,
+      bytes: (existing.keys[0].metadata || {}).size || 0,
+      existed: true
+    };
+  }
+  let downloaded = await downloadImageForStore(url, fetchImpl);
+  if (!downloaded) {
+    // Link-preview thumbnail: fall back to the embedded original.
+    const original = decodeExternalPreviewUrl(url);
+    if (original) downloaded = await downloadImageForStore(original, fetchImpl);
+  }
+  if (!downloaded) return null;
+  return storeImageBytes(env, key, downloaded.bytes, downloaded.contentType);
+}
+
+/*
+ * Store every image of one item (preview first, then media in order,
+ * 4 downloads at a time). Mutates copies: returns
+ * { previewImg, mediaUrls, stored, failed, bytes } where media entries
+ * gain `img` keys. Entries that already have `img` are kept as-is.
+ * `budget` caps new downloads for this call (subrequest limits).
+ */
+export async function storeItemImages(env, item, fetchImpl = fetch, budget = {}) {
+  const mediaUrls = normalizeMediaUrls(item.mediaUrls || []);
+  const result = {
+    previewImg: isStoredImageKey(item.previewImg) ? item.previewImg : '',
+    mediaUrls,
+    stored: 0,
+    failed: 0,
+    bytes: 0,
+    downloads: 0
+  };
+  if (!env.IMAGES) return result;
+  const usage = await kvUsageBytes(env);
+  if (usage >= KV_STOP_BYTES) return result;
+  const previewOnly = usage >= KV_PREVIEW_ONLY_BYTES;
+  const maxDownloads =
+    typeof budget.maxDownloads === 'number' ? budget.maxDownloads : 24;
+
+  const previewPath = (() => {
+    try {
+      return new URL(item.previewUrl || '').pathname;
+    } catch {
+      return '';
+    }
+  })();
+  const previewEntry = mediaUrls.find((m) => {
+    if (m.type !== 'image') return false;
+    try {
+      return new URL(m.url).pathname === previewPath && previewPath;
+    } catch {
+      return false;
+    }
+  });
+  if (!result.previewImg && previewEntry && previewEntry.img) {
+    result.previewImg = previewEntry.img;
+  }
+
+  const jobs = [];
+  if (!result.previewImg && item.previewUrl && !previewEntry) {
+    jobs.push({ url: item.previewUrl, preview: true });
+  }
+  if (!previewOnly) {
+    for (const entry of mediaUrls) {
+      if (entry.type === 'image' && !entry.img) jobs.push({ entry });
+    }
+  } else if (previewEntry && !previewEntry.img) {
+    jobs.push({ entry: previewEntry });
+  }
+  // Preview's own entry first so cards heal even if the rest time out.
+  jobs.sort((a, b) =>
+    a.preview || a.entry === previewEntry
+      ? -1
+      : b.preview || b.entry === previewEntry
+        ? 1
+        : 0
+  );
+
+  for (let i = 0; i < jobs.length; i += 4) {
+    const chunk = jobs.slice(i, i + 4).filter(() => {
+      if (result.downloads >= maxDownloads) return false;
+      result.downloads += 1;
+      return true;
+    });
+    if (!chunk.length) break;
+    const settled = await Promise.all(
+      chunk.map(async (job) => {
+        const url = job.preview ? job.url : job.entry.url;
+        // Uploaded screenshots live as data URLs; store those bytes too.
+        const dataMatch = String(url).match(
+          /^data:(image\/(?:jpeg|png|webp));base64,(.+)$/
+        );
+        if (dataMatch) {
+          try {
+            const binary = atob(dataMatch[2]);
+            const bytes = new Uint8Array(binary.length);
+            for (let j = 0; j < binary.length; j++) {
+              bytes[j] = binary.charCodeAt(j);
+            }
+            const key = await storedImageKeyFor(url);
+            return storeImageBytes(env, key, bytes.buffer, dataMatch[1]);
+          } catch {
+            return null;
+          }
+        }
+        return storeImageFromUrl(env, url, fetchImpl);
+      })
+    );
+    settled.forEach((stored, j) => {
+      const job = chunk[j];
+      if (stored) {
+        result.stored += 1;
+        result.bytes += stored.existed ? 0 : stored.bytes;
+        if (job.preview) result.previewImg = stored.key;
+        else job.entry.img = stored.key;
+      } else {
+        result.failed += 1;
+      }
+    });
+  }
+  if (!result.previewImg && previewEntry && previewEntry.img) {
+    result.previewImg = previewEntry.img;
+  }
+  return result;
+}
+
+/* GET /img?id=<key> — serve the KV copy (no auth, immutable). */
+export async function serveStoredImage(request, env, ctx = null) {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return json({ error: '只支援 GET' }, 405);
+  }
+  const id = new URL(request.url).searchParams.get('id') || '';
+  if (!isStoredImageKey(id) || !env.IMAGES) {
+    return json({ error: '找不到這張圖片' }, 404);
+  }
+  const cache =
+    typeof caches !== 'undefined' && caches.default ? caches.default : null;
+  const cacheKey = new Request(request.url, { method: 'GET' });
+  if (cache && request.method === 'GET') {
+    const hit = await cache.match(cacheKey).catch(() => null);
+    if (hit) {
+      const headers = new Headers(hit.headers);
+      headers.set('X-Img-Cache', 'HIT');
+      return new Response(hit.body, { status: hit.status, headers });
+    }
+  }
+  const found = await env.IMAGES.getWithMetadata('img:' + id, {
+    type: 'arrayBuffer'
+  }).catch(() => null);
+  if (!found || !found.value) {
+    return json({ error: '找不到這張圖片' }, 404);
+  }
+  const metadata = found.metadata || {};
+  const headers = {
+    'Content-Type': metadata.contentType || 'image/jpeg',
+    'Content-Length': String(found.value.byteLength),
+    'Cache-Control': STORED_IMAGE_CACHE_CONTROL,
+    'Access-Control-Allow-Origin': '*',
+    'X-Img-Cache': 'MISS'
+  };
+  const response = new Response(
+    request.method === 'HEAD' ? null : found.value,
+    { status: 200, headers }
+  );
+  if (cache && request.method === 'GET') {
+    const put = cache.put(cacheKey, response.clone()).catch(() => {});
+    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(put);
+    else await put;
+  }
+  return response;
+}
+
 function unescapeMediaText(text) {
   return String(text || '')
     .replace(/\\u0026/gi, '&')
@@ -693,7 +1059,8 @@ export function dedupeMedia(media) {
       pos: typeof item.pos === 'number' ? item.pos : Number.MAX_SAFE_INTEGER,
       priority: item.priority || 0,
       width: item.width || undefined,
-      height: item.height || undefined
+      height: item.height || undefined,
+      img: isStoredImageKey(item.img) ? item.img : undefined
     };
     const existing = byKey.get(key);
     if (!existing) {
@@ -707,13 +1074,17 @@ export function dedupeMedia(media) {
           ? entry
           : existing;
       keep.pos = Math.min(existing.pos, entry.pos);
+      // A stored KV copy from either side survives the merge.
+      keep.img = keep.img || existing.img || entry.img;
       byKey.set(key, keep);
     }
   }
   return [...byKey.values()]
     .sort((a, b) => a.pos - b.pos)
     .slice(0, MEDIA_PER_POST_MAX)
-    .map(({ url, type, width, height }) => ({ url, type, width, height }));
+    .map(({ url, type, width, height, img }) =>
+      img ? { url, type, width, height, img } : { url, type, width, height }
+    );
 }
 
 /* Union of two media lists (anonymous + session/embed), order kept. */
@@ -1803,17 +2174,17 @@ async function enrichAndAnalyzeInner(env, id, item, fetchImpl, options) {
       ? 'image'
       : item.mediaType || (meta.caption ? 'text' : '');
   const caption = meta.caption || item.caption || '';
+  let mergedMedia = media.length
+    ? normalizeMediaUrls(mergeMedia(media, item.mediaUrls || []))
+    : item.mediaUrls || [];
+  let previewImg = item.previewImg || '';
   // Settle fetch results immediately: if the background job is killed
   // during transcript/AI, content is saved and fetch_status is final
   // instead of wedging in fetching/analyzing.
   await updateItemColumns(env, id, {
     author: item.author || meta.author || '',
     preview_url: preview,
-    media_urls: JSON.stringify(
-      media.length
-        ? normalizeMediaUrls(mergeMedia(media, item.mediaUrls || []))
-        : item.mediaUrls || []
-    ),
+    media_urls: JSON.stringify(mergedMedia),
     caption,
     media_type: mediaType,
     fetch_status: fetchStatus,
@@ -1836,6 +2207,31 @@ async function enrichAndAnalyzeInner(env, id, item, fetchImpl, options) {
         : { analysis_status: 'failed' }),
     updated_at: new Date().toISOString()
   }).catch(() => {});
+
+  // Permanently store the images in KV while the signed CDN URLs are
+  // fresh — they expire within days and the photos would break.
+  // Bounded so a slow CDN cannot wedge the rest of enrichment;
+  // whatever did not store retries on the next enrich/backfill.
+  if (env.IMAGES && (preview || mergedMedia.length)) {
+    const storedImages = await withTimeout(
+      storeItemImages(
+        env,
+        { previewUrl: preview, previewImg, mediaUrls: mergedMedia },
+        fetchImpl
+      ).catch(() => null),
+      25000,
+      null
+    );
+    if (storedImages) {
+      previewImg = storedImages.previewImg || previewImg;
+      mergedMedia = storedImages.mediaUrls;
+      await updateItemColumns(env, id, {
+        preview_img: previewImg,
+        media_urls: JSON.stringify(mergedMedia),
+        updated_at: new Date().toISOString()
+      }).catch(() => {});
+    }
+  }
 
   const preserveSummary = Boolean(item.aiSummary) && !options.force;
 
@@ -1876,11 +2272,8 @@ async function enrichAndAnalyzeInner(env, id, item, fetchImpl, options) {
     title: item.title || meta.title || (analysis && analysis.title) || '',
     notes: item.notes || meta.summary || '',
     preview_url: preview,
-    media_urls: JSON.stringify(
-      media.length
-        ? normalizeMediaUrls(mergeMedia(media, item.mediaUrls || []))
-        : item.mediaUrls || []
-    ),
+    preview_img: previewImg,
+    media_urls: JSON.stringify(mergedMedia),
     caption,
     transcript,
     media_type: mediaType,
@@ -2044,6 +2437,143 @@ async function repairStale(request, env, fetchImpl, ctx) {
     limit: 6
   });
   return json({ repaired });
+}
+
+function itemNeedsImageBackfill(item) {
+  if (item.previewUrl && !item.previewImg) return true;
+  return (item.mediaUrls || []).some(
+    (m) => m.type === 'image' && !m.img
+  );
+}
+
+/*
+ * POST /items/backfill-images — store missing images into KV.
+ * First tries the stored CDN URLs; when those already expired
+ * (preview still unstored), re-enriches the post for fresh URLs
+ * (which itself stores images) and retries once. A few items per
+ * call to stay inside subrequest limits; repeat until remaining=0.
+ * Body: { limit?: 1-4, ids?: [...] }
+ */
+export async function backfillImages(env, fetchImpl = fetch, options = {}) {
+  if (!env.IMAGES) {
+    return { error: '後端尚未綁定 KV（IMAGES），無法永久保存圖片', status: 500 };
+  }
+  const { results: rows } = await env.DB.prepare(
+    'SELECT * FROM items ORDER BY created_at DESC'
+  ).all();
+  let items = (rows || []).map(rowToItem);
+  if (Array.isArray(options.ids) && options.ids.length) {
+    const wanted = new Set(options.ids.map(String));
+    items = items.filter((item) => wanted.has(item.id));
+  }
+  if (Array.isArray(options.excludeIds) && options.excludeIds.length) {
+    const excluded = new Set(options.excludeIds.map(String));
+    items = items.filter((item) => !excluded.has(item.id));
+  }
+  const pending = items.filter(itemNeedsImageBackfill);
+  const limit = Math.max(1, Math.min(4, options.limit || 2));
+  const batch = pending.slice(0, limit);
+  const results = [];
+  for (const item of batch) {
+    const report = {
+      id: item.id,
+      author: item.author,
+      stored: 0,
+      failed: 0,
+      refetched: false,
+      previewStored: Boolean(item.previewImg),
+      error: ''
+    };
+    try {
+      let current = item;
+      let stored = await storeItemImages(env, current, fetchImpl);
+      report.stored += stored.stored;
+      report.failed += stored.failed;
+      if (
+        ((current.previewUrl && !stored.previewImg) || stored.failed > 0) &&
+        isAllowedPostUrl(current.url)
+      ) {
+        // CDN URLs expired (or an external link-preview image that
+        // will never store): re-fetch the post for fresh ones. Enrich
+        // stores images itself; then mop up anything still missing.
+        report.refetched = true;
+        const refreshed = await enrichAndAnalyzeItem(env, current.id, fetchImpl, {
+          force: false
+        }).catch(() => null);
+        if (refreshed) {
+          current = refreshed;
+          stored = await storeItemImages(env, current, fetchImpl);
+          report.stored += stored.stored;
+          report.failed += stored.failed;
+        }
+      }
+      // After a successful re-fetch, image entries that still have no
+      // stored copy are dead expired URLs (the fresh fetch superseded
+      // them); keeping them would re-trigger backfill forever and show
+      // broken slides. Prune them once the preview is safely stored.
+      let mediaUrls = stored.mediaUrls;
+      if (
+        report.refetched &&
+        (stored.previewImg || current.previewImg)
+      ) {
+        // Prune only entries known dead: everything unstored when the
+        // preview itself had expired (fresh fetch superseded them),
+        // and external link-preview images (emg1) that never store.
+        // A normal image that failed transiently stays for retry.
+        const previewWasMissing = !item.previewImg;
+        const pruned = mediaUrls.filter((m) => {
+          if (m.type !== 'image' || m.img) return true;
+          if (previewWasMissing) return false;
+          try {
+            return !new URL(m.url).pathname.startsWith('/emg1/');
+          } catch {
+            return true;
+          }
+        });
+        report.pruned = mediaUrls.length - pruned.length;
+        mediaUrls = pruned;
+      }
+      await updateItemColumns(env, current.id, {
+        preview_img: stored.previewImg || current.previewImg || '',
+        media_urls: JSON.stringify(mediaUrls),
+        updated_at: new Date().toISOString()
+      });
+      report.previewStored = Boolean(
+        stored.previewImg || current.previewImg
+      );
+      if (!report.previewStored && current.previewUrl) {
+        report.error = report.refetched
+          ? '重新抓取後仍存不到預覽圖（貼文可能已刪除、私人或受眾限制）'
+          : '預覽圖下載失敗且無法重新抓取';
+      }
+    } catch (err) {
+      report.error = String((err && err.message) || err);
+    }
+    results.push(report);
+  }
+  const usage = await kvImageUsage(env).catch(() => null);
+  return {
+    processed: results.length,
+    remaining: pending.length - batch.length,
+    results,
+    usage
+  };
+}
+
+async function backfillImagesRoute(request, env, fetchImpl) {
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {
+    /* empty body is fine */
+  }
+  const result = await backfillImages(env, fetchImpl, {
+    limit: body && body.limit,
+    ids: body && body.ids,
+    excludeIds: body && body.excludeIds
+  });
+  if (result.error) return json({ error: result.error }, result.status || 500);
+  return json(result);
 }
 
 function validPreviewUrl(value) {
@@ -2234,6 +2764,7 @@ const UPDATABLE = {
   lastReviewedAt: ['last_reviewed_at', (v) => String(v ?? '')],
   source: ['source', (v) => String(v ?? '')],
   previewUrl: ['preview_url', (v) => validPreviewUrl(v)],
+  previewImg: ['preview_img', (v) => (isStoredImageKey(v) ? v : '')],
   mediaUrls: ['media_urls', (v) => JSON.stringify(normalizeMediaUrls(v))],
   aiSummary: ['ai_summary', (v) => String(v ?? '').slice(0, 4000)],
   keyPoints: ['key_points', (v) => JSON.stringify(parseJsonArray(v).slice(0, 8))],
@@ -2263,6 +2794,7 @@ async function updateItem(request, env, id) {
   // whole) must not wipe what the backend already fetched.
   const ENRICHED = {
     previewUrl: existing.preview_url,
+    previewImg: existing.preview_img,
     mediaUrls: existing.media_urls,
     aiSummary: existing.ai_summary,
     keyPoints: existing.key_points,
@@ -2449,6 +2981,24 @@ async function analyzeUploadedFile(env, item, file, posterUrl) {
     if (dataUrl.length <= MAX_PREVIEW_DATA_URL) {
       columns.preview_url = dataUrl;
       columns.media_urls = JSON.stringify([{ url: dataUrl, type: 'image' }]);
+    }
+    // Permanently store the screenshot in KV too (data URLs bloat D1
+    // and are capped); the frontend prefers /img?id= when present.
+    if (env.IMAGES) {
+      const key = await storedImageKeyFor(dataUrl).catch(() => '');
+      const stored = key
+        ? await storeImageBytes(env, key, bytes.buffer, type).catch(() => null)
+        : null;
+      if (stored) {
+        columns.preview_img = stored.key;
+        if (dataUrl.length <= MAX_PREVIEW_DATA_URL) {
+          columns.media_urls = JSON.stringify([
+            { url: dataUrl, type: 'image', img: stored.key }
+          ]);
+        }
+        // Oversize screenshot: preview_img alone carries it (the
+        // frontend renders /img?id= without a previewUrl).
+      }
     }
     if (!env.AI) {
       columns.analysis_status = 'failed';
@@ -2849,12 +3399,16 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
       service: 'saved-post-vault',
       version: 2,
       ai: Boolean(env.AI),
+      imageStore: Boolean(env.IMAGES),
       sessionConfigured: Boolean(
         String(env.META_SESSION_COOKIE || '').trim()
       )
     });
   }
   if (path === '/img') {
+    if (url.searchParams.has('id')) {
+      return serveStoredImage(request, env, ctx);
+    }
     return proxyImage(request, fetchImpl, ctx);
   }
   if (!env.DB) {
@@ -2893,6 +3447,8 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
     return listItems(env, fetchImpl, ctx);
   if (path === '/items/repair-stale' && request.method === 'POST')
     return repairStale(request, env, fetchImpl, ctx);
+  if (path === '/items/backfill-images' && request.method === 'POST')
+    return backfillImagesRoute(request, env, fetchImpl);
   if (path === '/items' && request.method === 'POST')
     return createItem(request, env, fetchImpl, ctx);
   if (path === '/upload' && request.method === 'POST')
