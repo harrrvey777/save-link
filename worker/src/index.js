@@ -8,6 +8,8 @@
  *
  * Endpoints (all JSON, CORS enabled for the GitHub Pages frontend):
  *   GET    /health       -> { ok: true }            (no auth)
+ *   GET    /img?u=<url>  -> Meta CDN image proxy + edge cache (no auth,
+ *                           allowlisted hosts, image only, size capped)
  *   GET    /items        -> { items: [...] }        (auth)
  *   POST   /items        -> create, deduped by URL  (auth)
  *                           body: { url, source?, title?, text?, ... }
@@ -450,6 +452,88 @@ export function isAllowedMediaUrl(raw) {
     host === 'fbcdn.net' ||
     host.endsWith('.fbcdn.net')
   );
+}
+
+/*
+ * GET /img?u=<meta-cdn-image-url> — image proxy with edge caching.
+ *
+ * Card/detail images are full-size Meta CDN originals (often 300KB+)
+ * spread across many scontent subdomains, and the signed URLs reject
+ * size-parameter edits (stp changes return 403), so thumbnails cannot
+ * be derived by rewriting the URL. Proxying through this Worker puts
+ * every image on one HTTP/2 host, lets Cloudflare's edge cache serve
+ * repeats, and sends a long immutable Cache-Control so the browser /
+ * service-worker cache can keep them. Cached copies also keep working
+ * after the signed CDN URL expires.
+ *
+ * No auth: <img> tags cannot send the bearer <redacted>. Abuse surface is
+ * bounded by the strict allowlist — https only, Meta CDN hosts only,
+ * GET only, image content-type only, size capped, no cookies or
+ * credentials forwarded upstream.
+ */
+const IMG_CACHE_CONTROL = 'public, max-age=604800, immutable';
+const IMG_FETCH_TIMEOUT_MS = 15000;
+
+export async function proxyImage(request, fetchImpl = fetch, ctx = null) {
+  if (request.method !== 'GET') {
+    return json({ error: '只支援 GET' }, 405);
+  }
+  const target = new URL(request.url).searchParams.get('u') || '';
+  if (!isAllowedMediaUrl(target)) {
+    return json({ error: '只允許 Meta CDN 圖片網址' }, 400);
+  }
+
+  const cache =
+    typeof caches !== 'undefined' && caches.default ? caches.default : null;
+  const cacheKey = new Request(request.url, { method: 'GET' });
+  if (cache) {
+    const hit = await cache.match(cacheKey).catch(() => null);
+    if (hit) {
+      const headers = new Headers(hit.headers);
+      headers.set('X-Img-Cache', 'HIT');
+      return new Response(hit.body, { status: hit.status, headers });
+    }
+  }
+
+  let upstream;
+  try {
+    upstream = await fetchImpl(target, {
+      method: 'GET',
+      headers: {
+        'User-Agent': BROWSER_UA,
+        Accept: 'image/avif,image/webp,image/*,*/*;q=0.8'
+      },
+      signal: AbortSignal.timeout(IMG_FETCH_TIMEOUT_MS),
+      cf: { cacheEverything: true, cacheTtl: 604800 }
+    });
+  } catch {
+    return json({ error: '圖片抓取失敗' }, 502);
+  }
+  const contentType = upstream.headers.get('Content-Type') || '';
+  if (!upstream.ok || !contentType.toLowerCase().startsWith('image/')) {
+    return json({ error: '圖片抓取失敗' }, 502);
+  }
+  const declared = Number(upstream.headers.get('Content-Length') || 0);
+  if (declared > MAX_IMAGE_BYTES) {
+    return json({ error: '圖片過大' }, 502);
+  }
+
+  // Stream the body through (tee'd into the edge cache) instead of
+  // buffering, so the browser starts receiving bytes immediately.
+  const headers = {
+    'Content-Type': contentType,
+    'Cache-Control': IMG_CACHE_CONTROL,
+    'Access-Control-Allow-Origin': '*',
+    'X-Img-Cache': 'MISS'
+  };
+  if (declared > 0) headers['Content-Length'] = String(declared);
+  const response = new Response(upstream.body, { status: 200, headers });
+  if (cache) {
+    const put = cache.put(cacheKey, response.clone()).catch(() => {});
+    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(put);
+    else await put;
+  }
+  return response;
 }
 
 function unescapeMediaText(text) {
@@ -2769,6 +2853,9 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
         String(env.META_SESSION_COOKIE || '').trim()
       )
     });
+  }
+  if (path === '/img') {
+    return proxyImage(request, fetchImpl, ctx);
   }
   if (!env.DB) {
     return json(
