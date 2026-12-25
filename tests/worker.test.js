@@ -1851,3 +1851,76 @@ test('worker repair-stale endpoint: synchronous repair settles stuck rows', asyn
   assert.equal(row.fetch_status, 'done');
   assert.notEqual(row.analysis_status, 'analyzing');
 });
+
+test('worker /img proxy: allowlist, method, headers, upstream validation', async () => {
+  const { handleRequest } = await loadWorker();
+  const env = makeEnv();
+  const imgUrl =
+    'https://scontent-tpe1-1.cdninstagram.com/v/t51.82787-15/123_n.jpg?stp=dst-jpg_e35_tt6&oh=abc';
+  const path = '/img?u=' + encodeURIComponent(imgUrl);
+
+  // Non-allowlisted host is rejected without any upstream fetch.
+  let calls = 0;
+  const countingFetch = async () => {
+    calls++;
+    return new Response('x', { headers: { 'Content-Type': 'image/jpeg' } });
+  };
+  const bad = await handleRequest(
+    req('GET', '/img?u=' + encodeURIComponent('https://evil.example.com/x.jpg')),
+    env,
+    countingFetch
+  );
+  assert.equal(bad.status, 400);
+  assert.equal(calls, 0);
+
+  // Missing u and non-GET are rejected.
+  assert.equal((await handleRequest(req('GET', '/img'), env, countingFetch)).status, 400);
+  assert.equal(
+    (await handleRequest(req('POST', path), env, countingFetch)).status,
+    405
+  );
+  assert.equal(calls, 0);
+
+  // Happy path: bytes pass through with long immutable cache headers,
+  // CORS, and no auth required.
+  const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+  const okFetch = async (url, opts) => {
+    calls++;
+    assert.equal(url, imgUrl);
+    assert.equal(opts.method, 'GET');
+    assert.ok(!('Cookie' in opts.headers));
+    return new Response(jpeg, {
+      status: 200,
+      headers: { 'Content-Type': 'image/jpeg', 'Content-Length': String(jpeg.length) }
+    });
+  };
+  const ok = await handleRequest(req('GET', path), env, okFetch);
+  assert.equal(ok.status, 200);
+  assert.equal(ok.headers.get('Content-Type'), 'image/jpeg');
+  assert.match(ok.headers.get('Cache-Control'), /max-age=604800/);
+  assert.match(ok.headers.get('Cache-Control'), /immutable/);
+  assert.equal(ok.headers.get('Access-Control-Allow-Origin'), '*');
+  assert.equal(ok.headers.get('X-Img-Cache'), 'MISS');
+  assert.deepEqual(new Uint8Array(await ok.arrayBuffer()), jpeg);
+
+  // Upstream non-image or error -> 502, never proxied through.
+  const htmlFetch = async () =>
+    new Response('<html></html>', {
+      status: 200,
+      headers: { 'Content-Type': 'text/html' }
+    });
+  assert.equal((await handleRequest(req('GET', path), env, htmlFetch)).status, 502);
+  const errFetch = async () => new Response('nope', { status: 403 });
+  assert.equal((await handleRequest(req('GET', path), env, errFetch)).status, 502);
+
+  // Oversized declared length -> 502.
+  const bigFetch = async () =>
+    new Response(jpeg, {
+      status: 200,
+      headers: {
+        'Content-Type': 'image/jpeg',
+        'Content-Length': String(9 * 1024 * 1024)
+      }
+    });
+  assert.equal((await handleRequest(req('GET', path), env, bigFetch)).status, 502);
+});
