@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS items (
   media_type       TEXT NOT NULL DEFAULT '',
   fetch_error      TEXT NOT NULL DEFAULT '',
   media_urls       TEXT NOT NULL DEFAULT '[]',
-  enrich_started_at TEXT NOT NULL DEFAULT ''
+  enrich_started_at TEXT NOT NULL DEFAULT '',
+  preview_img      TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS custom_categories (

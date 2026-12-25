@@ -24,3 +24,9 @@ database_id = "REPLACE_WITH_YOUR_DATABASE_ID"
 # Workers AI（免費額度）：Whisper 轉錄、摘要/分類、截圖看圖分析
 [ai]
 binding = "AI"
+
+# 永久保存貼文圖片（Meta CDN 簽名網址數天就過期）；免費額度 1GB
+# 建立： npx wrangler kv namespace create saved-post-vault-images
+[[kv_namespaces]]
+binding = "IMAGES"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
