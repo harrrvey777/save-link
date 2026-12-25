@@ -125,6 +125,8 @@
     }
   }
 
+  // Returns true when the local copy was written, so callers that need
+  // to react to a failed save (e.g. keep the detail dialog open) can.
   function saveItems() {
     try {
       localStorage.setItem(
@@ -136,12 +138,14 @@
           items: state.items
         })
       );
+      return true;
     } catch (e) {
       setFeedback(
         'backupFeedback',
         '無法寫入瀏覽器儲存空間（可能已滿或被封鎖），請先匯出 JSON 備份。',
         true
       );
+      return false;
     }
   }
 
@@ -871,6 +875,14 @@
     else dialog.setAttribute('open', '');
   }
 
+  function closeDetail() {
+    state.detailId = null;
+    var dialog = $('detailDialog');
+    if (!dialog) return;
+    if (dialog.open && typeof dialog.close === 'function') dialog.close();
+    else dialog.removeAttribute('open');
+  }
+
 
   /* ---------- download media (no external plugin needed) ---------- */
 
@@ -1162,15 +1174,43 @@
     bindDetailCarousel(item);
     $('detailEditForm').addEventListener('submit', function (event) {
       event.preventDefault();
+      var previous = {
+        title: item.title,
+        collection: item.collection,
+        notes: item.notes,
+        updatedAt: item.updatedAt
+      };
       item.title = $('detailTitleInput').value.trim();
       item.collection = $('detailCollection').value;
       item.notes = $('detailNotes').value.trim();
       touch(item);
-      saveItems();
+      if (!saveItems()) {
+        // Local save failed: undo the in-memory edit and stay in the
+        // detail view (the form still holds what was typed) so the
+        // change is not silently lost.
+        item.title = previous.title;
+        item.collection = previous.collection;
+        item.notes = previous.notes;
+        item.updatedAt = previous.updatedAt;
+        setFeedback(
+          'detailFeedback',
+          '儲存失敗：無法寫入瀏覽器儲存空間（可能已滿或被封鎖），修改尚未儲存。',
+          true
+        );
+        return;
+      }
+      // Saved locally: refresh the list so the new title/category show
+      // immediately, then close back to the list. Backend sync runs in
+      // the background and must not keep the dialog open.
       renderAll();
-      renderDetail(item);
-      setFeedback('detailFeedback', '已儲存。', false);
-      pushItemUpdate(item);
+      closeDetail();
+      pushItemUpdate(item).catch(function (err) {
+        setFeedback(
+          'listFeedback',
+          '修改已儲存在本機，但同步後端失敗：' + err.message,
+          true
+        );
+      });
     });
   }
 
