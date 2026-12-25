@@ -13,7 +13,7 @@
  * fallbacks are cached too. The cache is capped and trimmed oldest
  * first, and it survives app-shell version bumps.
  */
-var CACHE_NAME = 'saved-post-vault-v18';
+var CACHE_NAME = 'saved-post-vault-v19';
 var IMAGE_CACHE_NAME = 'saved-post-vault-images-v1';
 var IMAGE_CACHE_MAX_ENTRIES = 300;
 var APP_SHELL = [
@@ -63,8 +63,14 @@ self.addEventListener('activate', function (event) {
 
 function isImageRequest(request, url) {
   if (request.destination === 'image') return true;
-  // Download fetches of proxied images (destination is empty for fetch()).
-  if (url.pathname === '/img' && url.searchParams.has('u')) return true;
+  // Download fetches of proxied/stored images (destination is empty
+  // for fetch()). /img?id= is the permanent KV copy, /img?u= the proxy.
+  if (
+    url.pathname === '/img' &&
+    (url.searchParams.has('u') || url.searchParams.has('id'))
+  ) {
+    return true;
+  }
   var host = url.hostname.toLowerCase();
   return (
     host === 'cdninstagram.com' ||

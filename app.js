@@ -494,26 +494,43 @@
     return 'loading="lazy" decoding="async"';
   }
 
-  /* img tag for a post image via the proxy, original as one-time fallback. */
-  function postImgHtml(url, className, alt, index, brokenClass) {
-    var display = imageDisplayUrl(url);
-    var fallback =
-      display !== url
-        ? ' data-original="' + escapeHtml(url) + '"'
-        : '';
-    var onerror = brokenClass
-      ? ' onerror="if(this.dataset.original&&!this.dataset.fbk)' +
-        '{this.dataset.fbk=1;this.src=this.dataset.original}' +
-        'else{this.classList.add(\'' + brokenClass + '\');' +
-        'this.removeAttribute(\'src\')}"'
-      : ' onerror="if(this.dataset.original&&!this.dataset.fbk)' +
-        '{this.dataset.fbk=1;this.src=this.dataset.original}' +
-        'else{this.remove()}"';
+  /* Backend URL of the permanently stored KV copy of an image. */
+  function storedImageUrl(imgKey) {
+    if (!/^[a-f0-9]{40}$/.test(imgKey || '')) return '';
+    var endpoint = loadBackendSettings().endpoint || DEFAULT_BACKEND;
+    return endpoint + '/img?id=' + imgKey;
+  }
+
+  /*
+   * img tag for a post image. Source chain: permanently stored KV
+   * copy (/img?id=, never expires) -> /img proxy -> original CDN URL
+   * -> placeholder/remove. Signed CDN URLs expire within days, so the
+   * stored copy is the only durable one; the rest are fallbacks for
+   * images not stored yet.
+   */
+  function postImgHtml(url, className, alt, index, brokenClass, imgKey) {
+    var stored = storedImageUrl(imgKey);
+    var display = url ? imageDisplayUrl(url) : '';
+    var chain = [];
+    if (stored) chain.push(stored);
+    if (display && chain.indexOf(display) === -1) chain.push(display);
+    if (url && chain.indexOf(url) === -1) chain.push(url);
+    if (!chain.length) return '';
+    var fallbacks = chain.slice(1);
+    var onerror =
+      ' onerror="var f=(this.dataset.fbk||\'\').split(\'|\').filter(Boolean);' +
+      'if(f.length){this.dataset.fbk=f.slice(1).join(\'|\');this.src=f[0]}' +
+      (brokenClass
+        ? 'else{this.classList.add(\'' + brokenClass + '\');' +
+          'this.removeAttribute(\'src\')}"'
+        : 'else{this.remove()}"');
     return (
       '<img' +
       (className ? ' class="' + className + '"' : '') +
-      ' src="' + escapeHtml(display) + '"' +
-      fallback +
+      ' src="' + escapeHtml(chain[0]) + '"' +
+      (fallbacks.length
+        ? ' data-fbk="' + escapeHtml(fallbacks.join('|')) + '"'
+        : '') +
       ' alt="' + escapeHtml(alt || '') + '" ' +
       imgPriorityAttrs(index) +
       ' crossorigin="anonymous" referrerpolicy="no-referrer"' +
@@ -551,9 +568,11 @@
   function cardPreviewHtml(item, summary, index) {
     // Every grid card gets the same fixed-ratio media area, image or not,
     // so rows stay aligned instead of collapsing around text-only posts.
-    var preview = item.previewUrl || Core.itemImages(item)[0] || '';
-    if (preview) {
-      return postImgHtml(preview, 'card-preview', '', index, 'card-preview-broken');
+    var entry = Core.itemPreviewEntry(item);
+    if (entry && (entry.url || entry.img)) {
+      return postImgHtml(
+        entry.url, 'card-preview', '', index, 'card-preview-broken', entry.img
+      );
     }
     return (
       '<div class="card-preview card-preview-empty" aria-hidden="true"><span>' +
@@ -571,7 +590,11 @@
    */
   function itemCardHtml(item, modeOverride, index) {
     var mode = modeOverride || state.display.mode;
-    var preview = item.previewUrl || Core.itemImages(item)[0] || '';
+    var previewEntry = Core.itemPreviewEntry(item);
+    var preview =
+      previewEntry && (previewEntry.url || previewEntry.img)
+        ? previewEntry.url || previewEntry.img
+        : '';
     var summary = Core.cardText(
       item,
       mode === 'list' ? 180 : preview ? 140 : 240
@@ -599,7 +622,10 @@
 
     if (mode === 'list') {
       var thumb = preview
-        ? postImgHtml(preview, 'card-thumb', '', index, 'card-thumb-broken')
+        ? postImgHtml(
+            previewEntry.url, 'card-thumb', '', index, 'card-thumb-broken',
+            previewEntry.img
+          )
         : '<span class="card-thumb card-thumb-empty" aria-hidden="true">' +
           escapeHtml(
             (Core.PLATFORMS[item.platform] || '收藏').slice(0, 1)
@@ -956,10 +982,10 @@
     setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
   }
 
-  function fetchAsFile(url, filename) {
-    // Images go through the /img proxy first (CORS-enabled, edge-cached,
-    // usually already in the service-worker cache from browsing); the
-    // original CDN URL is the fallback. Videos are not proxied.
+  function fetchAsFile(url, filename, imgKey) {
+    // Images: permanently stored KV copy first (never expires), then
+    // the /img proxy (CORS-enabled, edge-cached), then the original
+    // CDN URL. Videos are not proxied or stored.
     var display = imageDisplayUrl(url);
     var attempt = function (target) {
       return fetch(target, { referrerPolicy: 'no-referrer' }).then(
@@ -969,10 +995,19 @@
         }
       );
     };
-    var fetched =
-      display !== url && !/\.(mp4|mov|webm|m4v)(\?|$)/i.test(url)
-        ? attempt(display).catch(function () { return attempt(url); })
-        : attempt(url);
+    var chain = [];
+    var stored = storedImageUrl(imgKey);
+    if (stored) chain.push(stored);
+    if (
+      display !== url &&
+      !/\.(mp4|mov|webm|m4v)(\?|$)/i.test(url)
+    ) {
+      chain.push(display);
+    }
+    if (url) chain.push(url);
+    var fetched = chain.reduce(function (promise, target) {
+      return promise.catch(function () { return attempt(target); });
+    }, Promise.reject(new Error('no source')));
     return fetched.then(function (blob) {
       return new File([blob], filename, {
         type: blob.type || 'application/octet-stream'
@@ -985,8 +1020,8 @@
    * Photos （儲存影像）; elsewhere a blob download. Cross-origin failures
    * fall back to opening the original for long-press save.
    */
-  function saveMediaFile(url, filename) {
-    return fetchAsFile(url, filename).then(function (file) {
+  function saveMediaFile(url, filename, imgKey) {
+    return fetchAsFile(url, filename, imgKey).then(function (file) {
       if (
         navigator.canShare &&
         navigator.canShare({ files: [file] }) &&
@@ -1003,13 +1038,14 @@
       triggerDownload(file, filename);
       return 'downloaded';
     }).catch(function () {
-      window.open(url, '_blank', 'noopener');
+      window.open(storedImageUrl(imgKey) || url, '_blank', 'noopener');
       return 'opened';
     });
   }
 
   function downloadDetailMedia(item, which) {
-    var images = Core.itemImages(item);
+    var entries = Core.itemImageEntries(item);
+    var images = entries.map(function (e) { return e.url; });
     var videoUrl = Core.itemVideoUrl(item);
     if (which === 'video') {
       if (!videoUrl) return;
@@ -1034,7 +1070,8 @@
       setFeedback('detailFeedback', '準備下載照片…', false);
       saveMediaFile(
         images[index],
-        Core.downloadFilename(item, index, images[index], 'image')
+        Core.downloadFilename(item, index, images[index], 'image'),
+        entries[index] && entries[index].img
       ).then(function (how) {
         setFeedback(
           'detailFeedback',
@@ -1052,7 +1089,11 @@
     var chain = Promise.resolve();
     images.forEach(function (url, i) {
       chain = chain.then(function () {
-        return fetchAsFile(url, Core.downloadFilename(item, i, url, 'image'))
+        return fetchAsFile(
+          url,
+          Core.downloadFilename(item, i, url, 'image'),
+          entries[i] && entries[i].img
+        )
           .then(function (file) { files.push(file); })
           .catch(function () { /* counted below */ });
       });
@@ -1101,15 +1142,21 @@
   }
 
   function detailMediaHtml(item) {
-    var images = Core.itemImages(item);
+    var entries = Core.itemImageEntries(item);
+    var images = entries.map(function (e) { return e.url; });
     if (!images.length) return '';
     if (images.length === 1) {
-      return postImgHtml(images[0], 'detail-preview', '', 0, null);
+      return postImgHtml(
+        images[0], 'detail-preview', '', 0, null, entries[0].img
+      );
     }
-    var slides = images.map(function (url, i) {
+    var slides = entries.map(function (entry, i) {
       return (
         '<div class="carousel-slide">' +
-        postImgHtml(url, '', '第 ' + (i + 1) + ' 張', i === 0 ? 0 : 99, null) +
+        postImgHtml(
+          entry.url, '', '第 ' + (i + 1) + ' 張', i === 0 ? 0 : 99, null,
+          entry.img
+        ) +
         '</div>'
       );
     }).join('');
@@ -1745,7 +1792,8 @@
         var changed = false;
         [
           'title', 'notes', 'collection', 'status', 'priority', 'reviewDate',
-          'previewUrl', 'aiSummary', 'transcript', 'caption', 'fetchStatus',
+          'previewUrl', 'previewImg', 'aiSummary', 'transcript', 'caption',
+          'fetchStatus',
           'analysisStatus', 'mediaType'
         ].forEach(
           function (field) {
