@@ -453,6 +453,75 @@
     );
   }
 
+  /*
+   * Display URL for a post image. Meta CDN originals are large and
+   * spread across many scontent subdomains; routing them through the
+   * backend Worker's /img proxy puts them on one host with edge +
+   * service-worker caching, so repeat opens are instant. Non-CDN URLs
+   * (uploads, data URLs) pass through untouched. If the proxy fails,
+   * the img onerror handler retries the original CDN URL once.
+   */
+  function imageDisplayUrl(url) {
+    if (!url || typeof url !== 'string') return url || '';
+    var host;
+    try {
+      host = new URL(url).hostname.toLowerCase();
+    } catch (e) {
+      return url;
+    }
+    var isMetaCdn =
+      host === 'cdninstagram.com' ||
+      host.endsWith('.cdninstagram.com') ||
+      host === 'fbcdn.net' ||
+      host.endsWith('.fbcdn.net');
+    if (!isMetaCdn) return url;
+    var endpoint = loadBackendSettings().endpoint || DEFAULT_BACKEND;
+    return endpoint + '/img?u=' + encodeURIComponent(url);
+  }
+
+  /*
+   * Loading priority by position: the first screenful loads eagerly
+   * (top rows at high priority) instead of lazy-delaying everything;
+   * the rest stay lazy so they don't compete for bandwidth.
+   */
+  function imgPriorityAttrs(index) {
+    if (typeof index === 'number' && index < 6) {
+      return 'loading="eager" fetchpriority="high" decoding="async"';
+    }
+    if (typeof index === 'number' && index < 12) {
+      return 'loading="eager" decoding="async"';
+    }
+    return 'loading="lazy" decoding="async"';
+  }
+
+  /* img tag for a post image via the proxy, original as one-time fallback. */
+  function postImgHtml(url, className, alt, index, brokenClass) {
+    var display = imageDisplayUrl(url);
+    var fallback =
+      display !== url
+        ? ' data-original="' + escapeHtml(url) + '"'
+        : '';
+    var onerror = brokenClass
+      ? ' onerror="if(this.dataset.original&&!this.dataset.fbk)' +
+        '{this.dataset.fbk=1;this.src=this.dataset.original}' +
+        'else{this.classList.add(\'' + brokenClass + '\');' +
+        'this.removeAttribute(\'src\')}"'
+      : ' onerror="if(this.dataset.original&&!this.dataset.fbk)' +
+        '{this.dataset.fbk=1;this.src=this.dataset.original}' +
+        'else{this.remove()}"';
+    return (
+      '<img' +
+      (className ? ' class="' + className + '"' : '') +
+      ' src="' + escapeHtml(display) + '"' +
+      fallback +
+      ' alt="' + escapeHtml(alt || '') + '" ' +
+      imgPriorityAttrs(index) +
+      ' crossorigin="anonymous" referrerpolicy="no-referrer"' +
+      onerror +
+      ' />'
+    );
+  }
+
   function fetchStatusLabel(item) {
     var label = Core.fetchStatusBadge(item);
     if (!label) return '';
@@ -479,18 +548,12 @@
     );
   }
 
-  function cardPreviewHtml(item, summary) {
+  function cardPreviewHtml(item, summary, index) {
     // Every grid card gets the same fixed-ratio media area, image or not,
     // so rows stay aligned instead of collapsing around text-only posts.
     var preview = item.previewUrl || Core.itemImages(item)[0] || '';
     if (preview) {
-      return (
-        '<img class="card-preview" src="' +
-        escapeHtml(preview) +
-        '" alt="" loading="lazy" referrerpolicy="no-referrer" ' +
-        'onerror="this.classList.add(\'card-preview-broken\');' +
-        'this.removeAttribute(\'src\')" />'
-      );
+      return postImgHtml(preview, 'card-preview', '', index, 'card-preview-broken');
     }
     return (
       '<div class="card-preview card-preview-empty" aria-hidden="true"><span>' +
@@ -506,7 +569,7 @@
    * - list: horizontal row, small thumbnail beside dense text
    * Items without a preview fall back to text in every mode.
    */
-  function itemCardHtml(item, modeOverride) {
+  function itemCardHtml(item, modeOverride, index) {
     var mode = modeOverride || state.display.mode;
     var preview = item.previewUrl || Core.itemImages(item)[0] || '';
     var summary = Core.cardText(
@@ -536,11 +599,7 @@
 
     if (mode === 'list') {
       var thumb = preview
-        ? '<img class="card-thumb" src="' +
-          escapeHtml(preview) +
-          '" alt="" loading="lazy" referrerpolicy="no-referrer" ' +
-          'onerror="this.classList.add(\'card-thumb-broken\');' +
-          'this.removeAttribute(\'src\')" />'
+        ? postImgHtml(preview, 'card-thumb', '', index, 'card-thumb-broken')
         : '<span class="card-thumb card-thumb-empty" aria-hidden="true">' +
           escapeHtml(
             (Core.PLATFORMS[item.platform] || '收藏').slice(0, 1)
@@ -565,7 +624,7 @@
     if (mode === 'photo') {
       return (
         open +
-        cardPreviewHtml(item, summary) +
+        cardPreviewHtml(item, summary, index) +
         '<span class="card-body">' +
         title +
         author +
@@ -580,7 +639,7 @@
     // mixed (default)
     return (
       open +
-      cardPreviewHtml(item, summary) +
+      cardPreviewHtml(item, summary, index) +
       '<span class="card-body">' +
       cardBadgesHtml(item) +
       title +
@@ -663,8 +722,8 @@
     list.className =
       'item-list view-' + state.display.mode + ' size-' + state.display.size;
     list.innerHTML = filtered
-      .map(function (item) {
-        return itemCardHtml(item);
+      .map(function (item, index) {
+        return itemCardHtml(item, null, index);
       })
       .join('');
     renderSelectBar(filtered);
@@ -898,10 +957,23 @@
   }
 
   function fetchAsFile(url, filename) {
-    return fetch(url, { referrerPolicy: 'no-referrer' }).then(function (res) {
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      return res.blob();
-    }).then(function (blob) {
+    // Images go through the /img proxy first (CORS-enabled, edge-cached,
+    // usually already in the service-worker cache from browsing); the
+    // original CDN URL is the fallback. Videos are not proxied.
+    var display = imageDisplayUrl(url);
+    var attempt = function (target) {
+      return fetch(target, { referrerPolicy: 'no-referrer' }).then(
+        function (res) {
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          return res.blob();
+        }
+      );
+    };
+    var fetched =
+      display !== url && !/\.(mp4|mov|webm|m4v)(\?|$)/i.test(url)
+        ? attempt(display).catch(function () { return attempt(url); })
+        : attempt(url);
+    return fetched.then(function (blob) {
       return new File([blob], filename, {
         type: blob.type || 'application/octet-stream'
       });
@@ -1032,16 +1104,13 @@
     var images = Core.itemImages(item);
     if (!images.length) return '';
     if (images.length === 1) {
-      return (
-        '<img class="detail-preview" src="' + escapeHtml(images[0]) +
-        '" alt="" referrerpolicy="no-referrer" onerror="this.remove()" />'
-      );
+      return postImgHtml(images[0], 'detail-preview', '', 0, null);
     }
     var slides = images.map(function (url, i) {
       return (
-        '<div class="carousel-slide"><img src="' + escapeHtml(url) +
-        '" alt="第 ' + (i + 1) + ' 張" loading="' + (i ? 'lazy' : 'eager') +
-        '" referrerpolicy="no-referrer" onerror="this.remove()" /></div>'
+        '<div class="carousel-slide">' +
+        postImgHtml(url, '', '第 ' + (i + 1) + ' 張', i === 0 ? 0 : 99, null) +
+        '</div>'
       );
     }).join('');
     var dots = images.map(function (_, i) {
