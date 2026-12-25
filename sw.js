@@ -13,7 +13,7 @@
  * fallbacks are cached too. The cache is capped and trimmed oldest
  * first, and it survives app-shell version bumps.
  */
-var CACHE_NAME = 'saved-post-vault-v19';
+var CACHE_NAME = 'saved-post-vault-v20';
 var IMAGE_CACHE_NAME = 'saved-post-vault-images-v1';
 var IMAGE_CACHE_MAX_ENTRIES = 300;
 var APP_SHELL = [

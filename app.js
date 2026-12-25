@@ -1274,7 +1274,10 @@
       categoryOptions + '</select></label>' +
       '<label class="field"><span>備註</span><textarea id="detailNotes" rows="3">' +
       escapeHtml(item.notes || '') + '</textarea></label>' +
+      '<div class="detail-edit-actions">' +
       '<button class="btn btn-ghost btn-small" type="submit">儲存修改</button>' +
+      '<button type="button" class="btn btn-ghost btn-small btn-danger" data-detail-action="delete">刪除此貼文</button>' +
+      '</div>' +
       '</form>' +
       '<details class="disclosure detail-more"><summary>更多操作</summary>' +
       '<div class="detail-actions">' +
@@ -1282,7 +1285,6 @@
       '<label class="btn btn-ghost btn-small file-btn">上傳截圖／影片' +
       '<input type="file" accept="image/*,video/*,audio/*" hidden data-detail-upload /></label>' +
       '<button type="button" class="btn btn-ghost btn-small" data-detail-action="edit">編輯</button>' +
-      '<button type="button" class="btn btn-ghost btn-small btn-danger" data-detail-action="delete">刪除</button>' +
       '</div>' +
       '<p class="hint">截圖會自動壓縮；影片／音訊上限 25MB。分析需已設定後端。</p>' +
       '</details>';
@@ -2567,7 +2569,13 @@
         $('detailDialog').close();
         openEdit(item.id);
       } else if (action === 'delete') {
-        deleteItem(item.id);
+        // Guard against double-taps while the backend delete runs.
+        // Success closes the detail (deleteItemsByIds); cancel/failure
+        // restores the button and stays in the detail view.
+        btn.disabled = true;
+        deleteItem(item.id).then(function (deleted) {
+          if (!deleted) btn.disabled = false;
+        });
       }
     });
     $('detailContent').addEventListener('change', function (event) {
