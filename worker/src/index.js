@@ -128,6 +128,17 @@ export function ensureSchema(env) {
           created_at TEXT NOT NULL
         )`
       ).run();
+      // KV image usage counter lives in D1, not KV: the KV free tier
+      // allows only 1,000 writes/day, so a meta counter updated per
+      // image would double the write cost of storing photos.
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS kv_image_usage (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          bytes INTEGER NOT NULL DEFAULT 0,
+          count INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL DEFAULT ''
+        )`
+      ).run();
       for (const [column, definition] of Object.entries(NEW_COLUMNS)) {
         try {
           await env.DB.prepare(
@@ -564,8 +575,13 @@ export async function proxyImage(request, fetchImpl = fetch, ctx = null) {
  * The frontend serves /img?id=<key> first and falls back to the proxy
  * / original URL. Videos are not stored (free KV is 1GB total).
  *
- * Caps: one image <= 3MB; usage is tracked in a meta counter —
- * past 850MB only previews are stored, past 950MB nothing new is
+ * Caps: one image <= 3MB; usage is tracked in D1 (kv_image_usage),
+ * updated once per enrich batch — never as a KV meta key, because
+ * the KV free tier allows only 1,000 writes/day (and 1,000 list
+ * ops/day; reads are 100,000/day). So storing one new image costs
+ * exactly one KV write, existence checks use get (not list), and
+ * duplicate images within a post are deduped before downloading.
+ * Past 850MB only previews are stored, past 950MB nothing new is
  * stored (CDN fallback keeps working). Deleting an item leaves its
  * KV copies behind: keys are content-addressed and may be shared.
  */
@@ -595,33 +611,96 @@ export async function storedImageKeyFor(url) {
     .slice(0, 40);
 }
 
-async function kvUsageBytes(env) {
+async function kvUsageRow(env) {
+  if (!env.DB) return null;
   try {
-    const raw = await env.IMAGES.get('meta:usage');
-    const parsed = raw ? JSON.parse(raw) : null;
-    return parsed && Number.isFinite(parsed.bytes) ? parsed.bytes : 0;
+    return await env.DB.prepare(
+      'SELECT bytes, count FROM kv_image_usage WHERE id = 1'
+    ).first();
   } catch {
-    return 0;
+    return null; /* table not created yet (ensureSchema runs first) */
   }
 }
 
-async function kvAddUsage(env, bytes, count) {
+async function kvSetUsage(env, bytes, count) {
+  if (!env.DB) return;
   try {
-    const raw = await env.IMAGES.get('meta:usage');
-    const parsed = raw ? JSON.parse(raw) : { bytes: 0, count: 0 };
-    await env.IMAGES.put(
-      'meta:usage',
-      JSON.stringify({
-        bytes: (parsed.bytes || 0) + bytes,
-        count: (parsed.count || 0) + count
-      })
-    );
+    await env.DB.prepare(
+      `INSERT INTO kv_image_usage (id, bytes, count, updated_at)
+       VALUES (1, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         bytes = excluded.bytes, count = excluded.count,
+         updated_at = excluded.updated_at`
+    )
+      .bind(bytes, count, new Date().toISOString())
+      .run();
   } catch {
     /* counter is advisory; backfill recomputes it from list() */
   }
 }
 
-/* Exact usage from KV list metadata; also refreshes the meta counter. */
+/*
+ * Current stored bytes from the D1 counter. On first use (no D1 row
+ * yet) it seeds once from the legacy KV `meta:usage` counter written
+ * by the old per-image accounting — a KV read, never a KV write.
+ * The legacy key is left in place; nothing reads it after seeding.
+ */
+export async function kvUsageBytes(env) {
+  const row = await kvUsageRow(env);
+  if (row && Number.isFinite(row.bytes)) return row.bytes;
+  let bytes = 0;
+  let count = 0;
+  try {
+    const raw = env.IMAGES ? await env.IMAGES.get('meta:usage') : null;
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (parsed) {
+      bytes = parsed.bytes || 0;
+      count = parsed.count || 0;
+    }
+  } catch {
+    /* no legacy counter */
+  }
+  if (env.DB) {
+    try {
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO kv_image_usage (id, bytes, count, updated_at)
+         VALUES (1, ?, ?, ?)`
+      )
+        .bind(bytes, count, new Date().toISOString())
+        .run();
+      const seeded = await kvUsageRow(env);
+      if (seeded && Number.isFinite(seeded.bytes)) return seeded.bytes;
+    } catch {
+      /* fall through to the legacy value */
+    }
+  }
+  return bytes;
+}
+
+/*
+ * Add one enrich batch's new images to the D1 counter (one D1 write
+ * per batch, zero KV writes). Seeds from the legacy counter first so
+ * pre-existing usage is not lost.
+ */
+export async function kvAddUsage(env, bytes, count) {
+  if (!env.DB || (!bytes && !count)) return;
+  try {
+    await kvUsageBytes(env);
+    await env.DB.prepare(
+      `INSERT INTO kv_image_usage (id, bytes, count, updated_at)
+       VALUES (1, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         bytes = bytes + excluded.bytes, count = count + excluded.count,
+         updated_at = excluded.updated_at`
+    )
+      .bind(bytes, count, new Date().toISOString())
+      .run();
+  } catch {
+    /* counter is advisory; backfill recomputes it from list() */
+  }
+}
+
+/* Exact usage from KV list metadata; refreshes the D1 counter. */
 export async function kvImageUsage(env) {
   if (!env.IMAGES) return { bytes: 0, count: 0 };
   let bytes = 0;
@@ -639,22 +718,45 @@ export async function kvImageUsage(env) {
     }
     cursor = page.list_complete ? undefined : page.cursor;
   } while (cursor);
-  await env.IMAGES.put('meta:usage', JSON.stringify({ bytes, count })).catch(
-    () => {}
-  );
+  await kvSetUsage(env, bytes, count);
   return { bytes, count };
 }
 
 /*
- * Download one CDN image into KV. Returns { key, bytes, existed } or
- * null (expired URL, non-image, oversize, no KV binding, over cap).
+ * Existing KV copy for a key, or null. Uses get (100k reads/day on
+ * the free tier), never list (only 1k/day) — and a hit means the
+ * caller must not spend a KV write re-storing the same image.
  */
-export async function storeImageBytes(env, key, bytes, contentType) {
+async function existingStoredImage(env, key) {
+  const found = await env.IMAGES.getWithMetadata('img:' + key, {
+    type: 'arrayBuffer'
+  }).catch(() => null);
+  if (!found || !found.value) return null;
+  return {
+    key,
+    bytes: (found.metadata || {}).size || found.value.byteLength || 0,
+    existed: true
+  };
+}
+
+/*
+ * Store one image's bytes in KV. Returns { key, bytes, existed } or
+ * null (non-image, oversize, no KV binding). Checks existence first
+ * so an already-stored image costs no KV write. Does NOT update the
+ * usage counter — callers batch that into D1 once (kvAddUsage).
+ * `knownAbsent` skips the existence re-check when the caller just
+ * verified absence itself.
+ */
+export async function storeImageBytes(env, key, bytes, contentType, options = {}) {
   if (!env.IMAGES || !isStoredImageKey(key)) return null;
   if (!bytes || !bytes.byteLength || bytes.byteLength > MAX_STORED_IMAGE_BYTES)
     return null;
   if (!String(contentType || '').toLowerCase().startsWith('image/'))
     return null;
+  if (!options.knownAbsent) {
+    const existing = await existingStoredImage(env, key);
+    if (existing) return existing;
+  }
   await env.IMAGES.put('img:' + key, bytes, {
     metadata: {
       contentType,
@@ -662,7 +764,6 @@ export async function storeImageBytes(env, key, bytes, contentType) {
       storedAt: new Date().toISOString()
     }
   });
-  await kvAddUsage(env, bytes.byteLength, 1);
   return { key, bytes: bytes.byteLength, existed: false };
 }
 
@@ -724,17 +825,10 @@ export async function storeImageFromUrl(env, url, fetchImpl = fetch) {
   if (!env.IMAGES || !isAllowedMediaUrl(url)) return null;
   const key = await storedImageKeyFor(url);
   // Already stored (same file from another post / earlier enrich)?
-  const existing = await env.IMAGES.list({
-    prefix: 'img:' + key,
-    limit: 1
-  }).catch(() => null);
-  if (existing && existing.keys.length) {
-    return {
-      key,
-      bytes: (existing.keys[0].metadata || {}).size || 0,
-      existed: true
-    };
-  }
+  // A KV get (cheap read quota) avoids both the download and a
+  // redundant KV write.
+  const existing = await existingStoredImage(env, key);
+  if (existing) return existing;
   let downloaded = await downloadImageForStore(url, fetchImpl);
   if (!downloaded) {
     // Link-preview thumbnail: fall back to the embedded original.
@@ -742,7 +836,9 @@ export async function storeImageFromUrl(env, url, fetchImpl = fetch) {
     if (original) downloaded = await downloadImageForStore(original, fetchImpl);
   }
   if (!downloaded) return null;
-  return storeImageBytes(env, key, downloaded.bytes, downloaded.contentType);
+  return storeImageBytes(env, key, downloaded.bytes, downloaded.contentType, {
+    knownAbsent: true
+  });
 }
 
 /*
@@ -808,8 +904,26 @@ export async function storeItemImages(env, item, fetchImpl = fetch, budget = {})
         : 0
   );
 
-  for (let i = 0; i < jobs.length; i += 4) {
-    const chunk = jobs.slice(i, i + 4).filter(() => {
+  // Dedupe within the post by stored-image key (same pathname =
+  // same file): one download and at most one KV write per unique
+  // image, however many entries reference it.
+  for (const job of jobs) {
+    job.url = job.preview ? job.url : job.entry.url;
+    job.key = await storedImageKeyFor(job.url);
+  }
+  const uniqueJobs = [];
+  const seenKeys = new Set();
+  for (const job of jobs) {
+    if (seenKeys.has(job.key)) continue;
+    seenKeys.add(job.key);
+    uniqueJobs.push(job);
+  }
+
+  const storedByKey = new Map();
+  let newBytes = 0;
+  let newCount = 0;
+  for (let i = 0; i < uniqueJobs.length; i += 4) {
+    const chunk = uniqueJobs.slice(i, i + 4).filter(() => {
       if (result.downloads >= maxDownloads) return false;
       result.downloads += 1;
       return true;
@@ -817,7 +931,7 @@ export async function storeItemImages(env, item, fetchImpl = fetch, budget = {})
     if (!chunk.length) break;
     const settled = await Promise.all(
       chunk.map(async (job) => {
-        const url = job.preview ? job.url : job.entry.url;
+        const url = job.url;
         // Uploaded screenshots live as data URLs; store those bytes too.
         const dataMatch = String(url).match(
           /^data:(image\/(?:jpeg|png|webp));base64,(.+)$/
@@ -829,8 +943,7 @@ export async function storeItemImages(env, item, fetchImpl = fetch, budget = {})
             for (let j = 0; j < binary.length; j++) {
               bytes[j] = binary.charCodeAt(j);
             }
-            const key = await storedImageKeyFor(url);
-            return storeImageBytes(env, key, bytes.buffer, dataMatch[1]);
+            return storeImageBytes(env, job.key, bytes.buffer, dataMatch[1]);
           } catch {
             return null;
           }
@@ -839,17 +952,27 @@ export async function storeItemImages(env, item, fetchImpl = fetch, budget = {})
       })
     );
     settled.forEach((stored, j) => {
-      const job = chunk[j];
-      if (stored) {
-        result.stored += 1;
-        result.bytes += stored.existed ? 0 : stored.bytes;
-        if (job.preview) result.previewImg = stored.key;
-        else job.entry.img = stored.key;
-      } else {
-        result.failed += 1;
+      storedByKey.set(chunk[j].key, stored);
+      if (stored && !stored.existed) {
+        newBytes += stored.bytes;
+        newCount += 1;
       }
     });
   }
+  for (const job of jobs) {
+    if (!storedByKey.has(job.key)) continue; /* over download budget */
+    const stored = storedByKey.get(job.key);
+    if (stored) {
+      result.stored += 1;
+      if (job.preview) result.previewImg = stored.key;
+      else job.entry.img = stored.key;
+    } else {
+      result.failed += 1;
+    }
+  }
+  result.bytes = newBytes;
+  // One D1 counter update for the whole batch; zero KV writes here.
+  if (newCount) await kvAddUsage(env, newBytes, newCount);
   if (!result.previewImg && previewEntry && previewEntry.img) {
     result.previewImg = previewEntry.img;
   }
@@ -2989,6 +3112,9 @@ async function analyzeUploadedFile(env, item, file, posterUrl) {
       const stored = key
         ? await storeImageBytes(env, key, bytes.buffer, type).catch(() => null)
         : null;
+      if (stored && !stored.existed) {
+        await kvAddUsage(env, stored.bytes, 1);
+      }
       if (stored) {
         columns.preview_img = stored.key;
         if (dataUrl.length <= MAX_PREVIEW_DATA_URL) {
