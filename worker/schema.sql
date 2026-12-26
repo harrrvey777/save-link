@@ -41,5 +41,15 @@ CREATE TABLE IF NOT EXISTS custom_categories (
   created_at TEXT NOT NULL
 );
 
+-- KV image usage counter. Kept in D1 (not a KV meta key) because the
+-- KV free tier allows only 1,000 writes/day; updated once per enrich
+-- batch. Seeded from the legacy KV meta:usage counter on first use.
+CREATE TABLE IF NOT EXISTS kv_image_usage (
+  id         INTEGER PRIMARY KEY CHECK (id = 1),
+  bytes      INTEGER NOT NULL DEFAULT 0,
+  count      INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_items_created_at ON items (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_items_status ON items (status);
