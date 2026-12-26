@@ -20,10 +20,12 @@ function fakeD1() {
   const rows = [];
   const pairing = { row: null };
   const categories = [];
+  const kvUsage = { row: null };
   return {
     rows,
     pairing,
     categories,
+    kvUsage,
     prepare(sql) {
       let params = [];
       const stmt = {
@@ -32,6 +34,9 @@ function fakeD1() {
           return stmt;
         },
         async first() {
+          if (sql.includes('FROM kv_image_usage')) {
+            return kvUsage.row;
+          }
           if (sql.includes('FROM pairing_codes')) {
             return pairing.row;
           }
@@ -97,6 +102,20 @@ function fakeD1() {
               row[col] =
                 raw === '?' ? params[paramIndex++] : raw.replace(/^'|'$/g, '');
             });
+          } else if (sql.includes('INSERT OR IGNORE INTO kv_image_usage')) {
+            if (!kvUsage.row) {
+              kvUsage.row = { bytes: params[0], count: params[1] };
+            }
+          } else if (sql.includes('INTO kv_image_usage')) {
+            if (sql.includes('bytes + excluded.bytes')) {
+              const base = kvUsage.row || { bytes: 0, count: 0 };
+              kvUsage.row = {
+                bytes: base.bytes + params[0],
+                count: base.count + params[1]
+              };
+            } else {
+              kvUsage.row = { bytes: params[0], count: params[1] };
+            }
           } else if (sql.includes('INSERT OR REPLACE INTO pairing_codes')) {
             pairing.row = {
               id: 1,
@@ -1928,16 +1947,21 @@ test('worker /img proxy: allowlist, method, headers, upstream validation', async
 
 function fakeKV() {
   const store = new Map();
+  const ops = { gets: 0, puts: 0, lists: 0 };
   return {
     store,
+    ops,
     async get(key) {
+      ops.gets++;
       const entry = store.get(key);
       return entry ? entry.value : null;
     },
     async put(key, value, options = {}) {
+      ops.puts++;
       store.set(key, { value, metadata: options.metadata || null });
     },
     async list({ prefix = '', limit = 1000 } = {}) {
+      ops.lists++;
       const keys = [...store.entries()]
         .filter(([name]) => name.startsWith(prefix))
         .slice(0, limit)
@@ -1945,6 +1969,7 @@ function fakeKV() {
       return { keys, list_complete: true, cursor: undefined };
     },
     async getWithMetadata(key) {
+      ops.gets++;
       const entry = store.get(key);
       if (!entry) return { value: null, metadata: null };
       return { value: entry.value, metadata: entry.metadata };
@@ -2141,4 +2166,87 @@ test('worker KV image store: emg1 link-preview falls back to original', async ()
   );
   assert.match(result.previewImg, /^[a-f0-9]{40}$/);
   assert.equal(result.mediaUrls[0].img, result.previewImg);
+});
+
+test('worker KV writes: one put per unique new image, usage in D1 not KV', async () => {
+  const { storeItemImages, kvUsageBytes, kvImageUsage } = await loadWorker();
+  const env = { ...makeEnv(), IMAGES: fakeKV() };
+  // Legacy per-image counter from before the D1 move: seeded by read,
+  // never rewritten in KV.
+  env.IMAGES.store.set('meta:usage', {
+    value: JSON.stringify({ bytes: 1000, count: 3 }),
+    metadata: null
+  });
+  const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
+  let fetches = 0;
+  const imgFetch = async () => {
+    fetches++;
+    return new Response(jpeg, {
+      status: 200,
+      headers: { 'Content-Type': 'image/jpeg' }
+    });
+  };
+  const urlA = 'https://scontent.cdninstagram.com/v/t51/aaa_n.jpg?oh=1';
+  const urlB = 'https://scontent.cdninstagram.com/v/t51/bbb_n.jpg?oh=2';
+  // Same file twice (different signed query) + one other image:
+  // deduped to 2 unique images.
+  const result = await storeItemImages(
+    env,
+    {
+      previewUrl: urlA,
+      previewImg: '',
+      mediaUrls: [
+        { url: urlA, type: 'image' },
+        { url: urlA.replace('oh=1', 'oh=99'), type: 'image' },
+        { url: urlB, type: 'image' }
+      ]
+    },
+    imgFetch
+  );
+  // normalizeMediaUrls already collapses the duplicate entry.
+  assert.equal(result.mediaUrls.length, 2);
+  assert.equal(result.stored, 2);
+  assert.equal(fetches, 2);
+  // Exactly one KV write per unique new image; no meta:usage put,
+  // no list() existence checks (list quota is also 1k/day).
+  assert.equal(env.IMAGES.ops.puts, 2);
+  assert.equal(env.IMAGES.ops.lists, 0);
+  assert.equal(
+    env.IMAGES.store.get('meta:usage').value,
+    JSON.stringify({ bytes: 1000, count: 3 })
+  );
+  // Usage seeded from legacy counter + this batch, stored in D1.
+  assert.equal(await kvUsageBytes(env), 1000 + jpeg.byteLength * 2);
+  assert.deepEqual(env.DB.kvUsage.row, {
+    bytes: 1000 + jpeg.byteLength * 2,
+    count: 5
+  });
+
+  // Re-storing the same post: existence get hits, zero KV writes,
+  // zero downloads, counter unchanged.
+  const again = await storeItemImages(
+    env,
+    {
+      previewUrl: urlA,
+      previewImg: '',
+      mediaUrls: [
+        { url: urlA, type: 'image' },
+        { url: urlB, type: 'image' }
+      ]
+    },
+    imgFetch
+  );
+  assert.equal(again.stored, 2);
+  assert.equal(fetches, 2);
+  assert.equal(env.IMAGES.ops.puts, 2);
+  assert.equal(await kvUsageBytes(env), 1000 + jpeg.byteLength * 2);
+
+  // Exact recalibration (backfill) lists once and rewrites only D1.
+  const exact = await kvImageUsage(env);
+  assert.deepEqual(exact, { bytes: jpeg.byteLength * 2, count: 2 });
+  assert.equal(env.IMAGES.ops.puts, 2);
+  assert.deepEqual(env.DB.kvUsage.row, {
+    bytes: jpeg.byteLength * 2,
+    count: 2
+  });
 });
